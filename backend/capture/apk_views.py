@@ -31,6 +31,7 @@ from rest_framework.views import APIView
 from accounts.models import AuditLog, User
 from accounts.permissions import IsApproved
 from accounts.utils import get_client_ip, log_action
+from evidence.crypto import EvidenceKeyLost
 from evidence.models import EvidenceRecord
 
 from apk_engine.container import DEFAULT_MAX_EXTRACT_BYTES, inspect_archive
@@ -479,7 +480,11 @@ class SecondOpinionView(APIView):
             body['already_filed'] = True
             return Response(body, status=status.HTTP_200_OK)
 
-        path, encrypted = second_opinion.store_report(data, report_sha)
+        try:
+            path, encrypted = second_opinion.store_report(data, report_sha)
+        except EvidenceKeyLost as exc:
+            # Refused rather than stored under a new key (field audit, F-02).
+            return Response({'detail': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         with transaction.atomic():
             report = ThirdPartyReport.objects.create(
                 tool=ThirdPartyReport.Tool.MOBSF, tool_version=summary['tool_version'][:40],

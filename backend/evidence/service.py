@@ -235,6 +235,18 @@ def ingest_evidence(
         f"{prefix}-{timezone.now():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
     ))
 
+    # Refused before anything touches the disk. Until 23 Nov 2026 the sealed
+    # copy was written first and the database refused the duplicate number
+    # afterwards, by which time the existing exhibit's file had been
+    # overwritten and it read TAMPERED for good (field audit, F-01).
+    taken = EvidenceRecord.objects.filter(exhibit_number=exhibit_number).first()
+    if taken is not None:
+        raise ValueError(
+            f'Exhibit number {exhibit_number} is already in use (sealed '
+            f'{taken.acquisition_timestamp:%d %b %Y}). Nothing was written. Use '
+            f'another number, or leave it blank to have one assigned.'
+        )
+
     store = Path(settings.EVIDENCE_ROOT)
     store.mkdir(parents=True, exist_ok=True)
     # Belt and braces: the suffix comes from a path the caller chose, so it is
@@ -245,87 +257,116 @@ def ingest_evidence(
         raise ValueError(
             f"Refusing to write {destination} — it falls outside the evidence store."
         )
-    shutil.copy2(source, destination)
+    # Created exclusively, so no path can overwrite a file already in the
+    # store: not a second request racing this one for the same number, and
+    # not a file left there by an earlier failure, which may be the only copy.
+    try:
+        handle = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ValueError(
+            f'A file named {destination.name} is already in the evidence store, '
+            f'though no exhibit records it. It was left untouched and nothing '
+            f'was written; use another exhibit number.'
+        ) from None
+    written = [destination]
+    try:
+        with open(source, 'rb') as src, os.fdopen(handle, 'wb') as out:
+            shutil.copyfileobj(src, out)
+        shutil.copystat(source, destination)
 
-    # Hash before encrypting. The digest that goes on the certificate is of the
-    # capture as seized, which is the only digest anyone outside this system
-    # can reproduce from the same file.
-    digests, size = hash_file(destination)
+        # Hash before encrypting. The digest that goes on the certificate is of the
+        # capture as seized, which is the only digest anyone outside this system
+        # can reproduce from the same file.
+        digests, size = hash_file(destination)
 
-    encrypted_at_rest = False
-    encryption_algorithm = ''
-    key = crypto.load_key(create=True)
-    if key is not None:
-        # Written alongside and swapped in, so a failure part-way through
-        # leaves the plaintext copy intact rather than a half-encrypted file
-        # that no longer hashes to anything.
-        sealed = destination.with_suffix(destination.suffix + '.enc')
-        crypto.encrypt_file(destination, sealed, key)
-        os.replace(sealed, destination)
-        encrypted_at_rest = True
-        encryption_algorithm = crypto.ALGORITHM
+        encrypted_at_rest = False
+        encryption_algorithm = ''
+        encryption_key_id = ''
+        key = crypto.load_key(create=True)
+        if key is not None:
+            # Written alongside and swapped in, so a failure part-way through
+            # leaves the plaintext copy intact rather than a half-encrypted file
+            # that no longer hashes to anything.
+            sealed = destination.with_suffix(destination.suffix + '.enc')
+            written.append(sealed)
+            crypto.encrypt_file(destination, sealed, key)
+            os.replace(sealed, destination)
+            encrypted_at_rest = True
+            encryption_algorithm = crypto.ALGORITHM
+            encryption_key_id = crypto.key_id(key)
 
-    # Carry the provenance manifest into the store beside the sealed copy.
-    #
-    # Without this the statement of origin stays next to the *original* file,
-    # and re-importing the sealed copy — which is exactly what someone does
-    # when reprocessing an exhibit — produced a new record marked "unattested".
-    # A synthetic capture would have quietly downgraded to "origin unknown",
-    # which is less alarming than the truth. The manifest carries the file's
-    # digest, so the copy still only describes the bytes it was written for.
-    if manifest is not None:
-        from capture.provenance import manifest_path as _manifest_path
+        # Carry the provenance manifest into the store beside the sealed copy.
+        #
+        # Without this the statement of origin stays next to the *original* file,
+        # and re-importing the sealed copy — which is exactly what someone does
+        # when reprocessing an exhibit — produced a new record marked "unattested".
+        # A synthetic capture would have quietly downgraded to "origin unknown",
+        # which is less alarming than the truth. The manifest carries the file's
+        # digest, so the copy still only describes the bytes it was written for.
+        if manifest is not None:
+            from capture.provenance import manifest_path as _manifest_path
 
-        try:
-            shutil.copy2(_manifest_path(source), _manifest_path(destination))
-        except OSError:
-            # A missing or unreadable sidecar is not a reason to refuse
-            # custody of the evidence; the origin is already recorded on the
-            # record itself.
-            pass
+            try:
+                shutil.copy2(_manifest_path(source), _manifest_path(destination))
+                written.append(Path(_manifest_path(destination)))
+            except OSError:
+                # A missing or unreadable sidecar is not a reason to refuse
+                # custody of the evidence; the origin is already recorded on the
+                # record itself.
+                pass
 
-    record = EvidenceRecord.objects.create(
-        exhibit_number=exhibit_number,
-        original_filename=original_filename or source.name,
-        stored_path=str(destination),
-        file_size_bytes=size,
-        encrypted_at_rest=encrypted_at_rest,
-        encryption_algorithm=encryption_algorithm,
-        sha256_hash=digests['sha256'],
-        md5_hash=digests.get('md5', ''),
-        sha1_hash=digests.get('sha1', ''),
-        acquisition_timestamp=timezone.now(),
-        case_reference=case_reference,
-        fir_number=fir_number,
-        police_station=police_station,
-        seized_from=seized_from,
-        device_make_model=device_make_model,
-        device_serial=device_serial,
-        device_identifier=device_identifier,
-        acquisition_notes=acquisition_notes,
-        provenance=declared_provenance,
-        provenance_detail=provenance_detail,
-        collected_by=collected_by,
-        last_verified_at=timezone.now(),
-    )
+        record = EvidenceRecord.objects.create(
+            exhibit_number=exhibit_number,
+            original_filename=original_filename or source.name,
+            stored_path=str(destination),
+            file_size_bytes=size,
+            encrypted_at_rest=encrypted_at_rest,
+            encryption_algorithm=encryption_algorithm,
+            encryption_key_id=encryption_key_id,
+            sha256_hash=digests['sha256'],
+            md5_hash=digests.get('md5', ''),
+            sha1_hash=digests.get('sha1', ''),
+            acquisition_timestamp=timezone.now(),
+            case_reference=case_reference,
+            fir_number=fir_number,
+            police_station=police_station,
+            seized_from=seized_from,
+            device_make_model=device_make_model,
+            device_serial=device_serial,
+            device_identifier=device_identifier,
+            acquisition_notes=acquisition_notes,
+            provenance=declared_provenance,
+            provenance_detail=provenance_detail,
+            collected_by=collected_by,
+            last_verified_at=timezone.now(),
+        )
 
-    record_custody(
-        record, CustodyEvent.Action.ACQUIRED, actor=collected_by,
-        detail=(
-            f"Acquired from {source.name} ({size:,} bytes) · "
-            f"provenance: {record.get_provenance_display()}"
-        ),
-        actor_ip=actor_ip,
-    )
-    record_custody(
-        record, CustodyEvent.Action.HASHED, actor=collected_by,
-        detail=(
-            f"SHA256={digests['sha256']} "
-            f"SHA1={digests.get('sha1', '')} MD5={digests.get('md5', '')}"
-        ),
-        actor_ip=actor_ip,
-    )
-    return record
+        record_custody(
+            record, CustodyEvent.Action.ACQUIRED, actor=collected_by,
+            detail=(
+                f"Acquired from {source.name} ({size:,} bytes) · "
+                f"provenance: {record.get_provenance_display()}"
+            ),
+            actor_ip=actor_ip,
+        )
+        record_custody(
+            record, CustodyEvent.Action.HASHED, actor=collected_by,
+            detail=(
+                f"SHA256={digests['sha256']} "
+                f"SHA1={digests.get('sha1', '')} MD5={digests.get('md5', '')}"
+            ),
+            actor_ip=actor_ip,
+        )
+        return record
+    except BaseException:
+        # Only what this call created is removed: the destination was created
+        # exclusively above, so it cannot be anyone else's file.
+        for path in written:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 @transaction.atomic
@@ -353,7 +394,8 @@ def issue_certificate(
     ok, computed = evidence.verify()
     if ok is None:
         raise ValueError(
-            f"Refusing to certify {evidence.exhibit_number}: the stored copy could not be read, "
+            f"Refusing to certify {evidence.exhibit_number}: "
+            f"{evidence.unchecked_reason or 'the stored copy could not be read'}, "
             f"so its integrity was not checked"
         )
     if not ok:
@@ -500,7 +542,8 @@ def sign_part_b(certificate, user, name='', designation='', organisation='',
     ok, computed = certificate.evidence.verify()
     if ok is None:
         raise ValueError(
-            f"Refusing to countersign {certificate.reference}: the stored copy could not be read, "
+            f"Refusing to countersign {certificate.reference}: "
+            f"{certificate.evidence.unchecked_reason or 'the stored copy could not be read'}, "
             f"so its integrity was not checked"
         )
     if not ok:

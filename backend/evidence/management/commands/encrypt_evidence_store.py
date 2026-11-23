@@ -5,7 +5,7 @@
 import os
 from pathlib import Path
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from evidence import crypto
 from evidence.models import CustodyEvent, EvidenceRecord
@@ -26,7 +26,10 @@ class Command(BaseCommand):
         if not state['enabled'] and not opts['dry_run']:
             # Generating a key as a side effect of a maintenance command is how
             # a key ends up somewhere nobody wrote down.
-            key = crypto.load_key(create=True)
+            try:
+                key = crypto.load_key(create=True)
+            except crypto.EvidenceKeyLost as exc:
+                raise CommandError(str(exc)) from None
             if key is None:
                 self.stderr.write(self.style.ERROR(
                     'Encryption is switched off (EVIDENCE_ENCRYPTION=off). '
@@ -81,7 +84,9 @@ class Command(BaseCommand):
 
             record.encrypted_at_rest = True
             record.encryption_algorithm = crypto.ALGORITHM
-            record.save(update_fields=['encrypted_at_rest', 'encryption_algorithm'])
+            record.encryption_key_id = crypto.key_id(key)
+            record.save(update_fields=['encrypted_at_rest', 'encryption_algorithm',
+                                       'encryption_key_id'])
             record_custody(
                 record, CustodyEvent.Action.ENCRYPTED,
                 detail=(f'Store encrypted with {crypto.ALGORITHM}. The recorded '

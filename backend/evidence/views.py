@@ -33,7 +33,7 @@ from .service import (
 
 def _seal_word(ok):
     """One word for a three-valued seal check, for logs and custody text."""
-    return {True: 'intact', False: 'FAILED', None: 'NOT CHECKED (unreadable)'}[ok]
+    return {True: 'intact', False: 'FAILED', None: 'NOT CHECKED'}[ok]
 
 class CustodyEventSerializer(ModelSerializer):
     actor_username = CharField(source='actor.username', read_only=True, default=None)
@@ -154,7 +154,7 @@ def _signed_package_response(request, records, case=None):
     for record in records:
         record_custody(
             record, CustodyEvent.Action.EXPORTED, actor=request.user,
-            detail=f'Signed case package exported (signing key {fingerprint[:16]})',
+            detail=f'{signing.EXPORT_DETAIL_PREFIX}{fingerprint[:16]})',
             actor_ip=get_client_ip(request),
         )
 
@@ -478,7 +478,8 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
         ok, computed = record.verify()
 
         if ok is None:
-            detail = 'Integrity NOT CHECKED: the stored copy could not be read'
+            detail = ('Integrity NOT CHECKED: '
+                      + (record.unchecked_reason or 'the stored copy could not be read'))
         elif ok:
             detail = 'Integrity verified'
         else:

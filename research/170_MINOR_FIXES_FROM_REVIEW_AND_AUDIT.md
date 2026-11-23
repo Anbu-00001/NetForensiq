@@ -9,7 +9,7 @@ at the end.
 | Point | Checked | Outcome |
 |---|---|---|
 | `docker-compose.yml` mounts no volume at `/app/data` (audit F-02/F-03) | Confirmed: the Dockerfile puts the evidence key, signing key and update trust list there; the main compose file mounted only the evidence store and the database | **Fixed.** `data:/app/data` added. The air-gapped compose already had it. A test holds it there |
-| Key regenerated silently when its file is missing (F-02) | Confirmed in `crypto.load_key(create=True)` | **Open**, behaviour change: see below |
+| Key regenerated silently when its file is missing (F-02) | Confirmed in `crypto.load_key(create=True)` | **Fixed 23 Nov 2026** in [research/171](171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md) |
 | `.env.example` sets `DEBUG=True`; the code defaults to `False` | Confirmed | **Fixed.** Example says `False`; a test holds it there |
 | Four `check --deploy` warnings (HSTS, SSL redirect, secure session and CSRF cookie) | Confirmed: five warnings on the shipped settings | **Fixed behind one switch.** `HTTPS_ONLY`, off by default because the default deployment is plain HTTP on loopback. With it on, two warnings remain (`SECURE_HSTS_INCLUDE_SUBDOMAINS`, `SECURE_HSTS_PRELOAD`), left unset because each commits a whole domain |
 | No way to remove Django's `/admin/` | Confirmed | **Fixed.** `ADMIN_ENABLED=false` removes the route. Default unchanged |
@@ -43,9 +43,9 @@ runtime.
 
 ## Not in this note: the faults that change behaviour
 
-* Reusing an exhibit number overwrites the sealed file before the database refuses it (F-01).
-* A missing evidence or signing key is regenerated silently, and every older exhibit then reads
-  as altered (F-02).
+* Reusing an exhibit number overwrote the sealed file before the database refused it (F-01), and
+  a missing evidence or signing key was regenerated silently, after which every older exhibit read
+  as altered (F-02). Both fixed on 23 Nov 2026: [research/171](171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md).
 * The certificate ticks "Computer/Storage Media" and "Operated by me" from fixed defaults (F-04).
 * Findings an officer dismissed still appear in the report and the SIEM export (F-05).
 * Per-case access control, the severity cap for network rules, and running the APK engine as a

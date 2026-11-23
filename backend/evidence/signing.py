@@ -51,6 +51,26 @@ class SigningKeyError(Exception):
     """The configured key is unusable. Never swallowed: a wrong key is not a missing one."""
 
 
+# The custody text written on every signed export (evidence/views.py). It is
+# how this installation knows a key has signed something that left it.
+EXPORT_DETAIL_PREFIX = 'Signed case package exported (signing key '
+
+
+def earlier_signer():
+    """
+    The fingerprint prefix of the key that signed the most recent package this
+    installation exported, or '' when it has exported none.
+    """
+    from .models import CustodyEvent  # imported here: models import this module's users
+    event = (CustodyEvent.objects
+             .filter(action=CustodyEvent.Action.EXPORTED,
+                     detail__startswith=EXPORT_DETAIL_PREFIX)
+             .order_by('-id').first())
+    if event is None:
+        return ''
+    return event.detail[len(EXPORT_DETAIL_PREFIX):].split(')', 1)[0]
+
+
 def _key_file():
     return Path(getattr(settings, 'SIGNING_KEY_FILE',
                         Path(settings.BASE_DIR) / '.signing.key'))
@@ -63,13 +83,19 @@ def _from_seed(seed, source):
     return Ed25519PrivateKey.from_private_bytes(seed)
 
 
-def load_private_key(create=False):
+def load_private_key(create=False, replace_lost=False):
     """
     The signing key, or None when there is none and `create` is False.
 
     Order: an explicit setting (so a deployment can keep it off this disk), then
     the key file. `create=True` generates the file, and only then — a key made
     by importing a module is a key made by running the test suite.
+
+    It is not generated once a package signed by an earlier key has left this
+    installation: a new key would sign later packages with a fingerprint that
+    matches nothing a court was given, and say nothing about it (field audit,
+    F-02). `replace_lost=True`, passed only by `manage.py replace_lost_key`,
+    overrides that.
     """
     configured = getattr(settings, 'PACKAGE_SIGNING_KEY', '') or os.getenv(
         'PACKAGE_SIGNING_KEY', '')
@@ -86,6 +112,18 @@ def load_private_key(create=False):
 
     if not create:
         return None
+
+    if not replace_lost:
+        earlier = earlier_signer()
+        if earlier:
+            raise SigningKeyError(
+                f'packages signed by key {earlier} have already been exported, '
+                f'and that key is not configured (PACKAGE_SIGNING_KEY is unset and '
+                f'{path} does not exist). A new key was not generated: its packages '
+                f'would match no fingerprint given out before. Restore the key. Only '
+                f'if it is truly lost, run "manage.py replace_lost_key signing '
+                f'--old-key-is-lost" and give recipients the new fingerprint.'
+            )
 
     seed = os.urandom(SEED_BYTES)
     path.parent.mkdir(parents=True, exist_ok=True)

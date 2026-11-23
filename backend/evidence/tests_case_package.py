@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from accounts.models import AuditLog, User
@@ -36,7 +36,9 @@ from .service import issue_certificate, record_custody, verify_custody_chain
 from .tests_cases import CaseFixtureMixin
 
 
-class SigningKeyTests(SimpleTestCase):
+# A TestCase since 23 Nov 2026: generating a key now asks the database whether
+# a package signed by an earlier key has already been exported (field audit, F-02).
+class SigningKeyTests(TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.enterContext(override_settings(

@@ -9,7 +9,7 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev)
 [![Scapy](https://img.shields.io/badge/Scapy-2.7-F7931E?style=flat-square)](https://scapy.net)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docker.com)
-[![Tests](https://img.shields.io/badge/tests-911_passing-1B6E3C?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-931_passing-1B6E3C?style=flat-square)](#tests)
 [![CI](https://github.com/Anbu-00001/NetForensiq/actions/workflows/ci.yml/badge.svg)](https://github.com/Anbu-00001/NetForensiq/actions/workflows/ci.yml)
 [![Outbound](https://img.shields.io/badge/Outbound_connections-none_by_default-1B6E3C?style=flat-square)](#runs-without-a-network)
 [![BSA §63](https://img.shields.io/badge/BSA_2023_§63-certificate_form%2C_not_legally_reviewed-6B3FA0?style=flat-square)](#bsa-section-63-certificates)
@@ -280,6 +280,10 @@ Tampering is reported as *"the chain breaks at event 3"* — not a silent boolea
 **Where the log ends.** A hash chain shows that nothing before the last entry was changed or removed. It cannot show that the last few entries were deleted, because the shorter log still re-derives link by link; a blind audit on 31 Oct 2026 deleted them and the check said intact. Each exhibit now has a recorded end (entry count and last hash), moved in the same locked transaction as every append, and the check compares the log with it. Someone who can write to the database can move that record too, so the anchor outside the database is the end of the log printed on each Section 63 certificate, in full, and the head hash in each signed package. The certificate's Officer column now leads with the badge, which the entry hash covers, rather than the account name, which it does not.
 
 **A seal check has three answers.** Intact, failed, or not checked. A file that cannot be read (missing, permission denied, disk full while decrypting) or an encrypted store whose key is not configured is reported as not checked and leaves the exhibit's status alone. Until 31 Oct 2026 any of those set the permanent *Integrity check FAILED* status. A failed hash or a failed authentication tag still sets it. The anonymous verify page and the status strip reuse a check made in the last 15 minutes (`SEAL_CHECK_REUSE_SECONDS`) and say when it was made, rather than hashing the whole exhibit for every request; the officer's Verify button always hashes now.
+
+**A lost key is not an altered exhibit.** Each encrypted exhibit records which key sealed it (a hash of the key, never the key). An exhibit checked under a different key is reported as not checked, naming both keys, and keeps its status. Until 23 Nov 2026 a missing key file was silently replaced on the next upload, and every older exhibit then failed under the new key and read *Integrity check FAILED* for good, from the anonymous page as well; a missing signing key was replaced on the next export, so later packages carried a fingerprint matching nothing a court had been given (field audit, F-02). Neither key is generated any more once something depends on it: intake, filing a second opinion and export are refused, with a message saying to restore the key. If it is truly lost, `manage.py replace_lost_key evidence --old-key-is-lost` (or `signing`) makes a new one on purpose, and for the evidence key writes a custody entry on every exhibit sealed under the old one. Exhibits sealed before 23 Nov get their key recorded by migration 0013, but only if their first chunk opens under the configured key; the rest get it at their next successful check.
+
+**An exhibit number is never reused.** A number already in use is refused before anything is written, and the sealed copy is created exclusively, so no request can overwrite a file in the store. Until 23 Nov 2026 a duplicate number typed at upload overwrote the existing exhibit's sealed file before the database refused the duplicate, and that exhibit then read *Integrity check FAILED* for good, with nothing in its custody log saying why (field audit, F-01). Installations that ran an earlier version should look for a failed exhibit whose *INTEGRITY FAILED* custody entry gives another exhibit's SHA-256 as the computed hash; no tool for that search ships yet ([research/171](research/171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md)).
 
 ---
 
@@ -1022,14 +1026,14 @@ Only indicator feeds and three named engine files can be updated. **The baseline
 ## Tests
 
 ```bash
-docker exec netforensiq python manage.py test    # 911 backend tests
+docker exec netforensiq python manage.py test    # 931 backend tests
 cd frontend && npx playwright test               # Playwright E2E
 cd verifier && npm test                          # offline verifier: known answers, a real browser, reproducible build
 ```
 
 <div align="center">
 
-**`Ran 911 tests — OK`**
+**`Ran 931 tests — OK`**
 
 </div>
 
@@ -1134,7 +1138,7 @@ This project was built for a hackathon and it is **not finished**. Stated plainl
 - **Sign-in tokens are kept in `sessionStorage`**, readable by any script in the page. What protects them is a strict Content-Security-Policy on the interface (only the app's own scripts, no inline script, no eval, no request to another origin). Checked in Chromium on 30 Oct 2026 against the built app served by Django: eight screens, no violations, and an injected inline script and a cross-origin `fetch` both refused. The policy is only sent when Django serves the interface, not under the Vite development server. Moving tokens to `HttpOnly` cookies has not been done.
 - **The rate limits were not what the documents said, until 30 Oct 2026.** From 21 Aug every default was 10,000/hour, set for demonstrations, while `.env.example` and PROGRESS.md said sign-in was limited to eight an hour. The documented values are the defaults again, and a test now compares the code, `docker-compose.yml` and `.env.example`. A blind audit on 31 Oct 2026 then got fifteen wrong passwords past the eight-an-hour limit by changing `X-Forwarded-For` on each try, because the server believed that header. It no longer does unless told a proxy is in front (`TRUSTED_PROXY_COUNT`), and attempts at one account are also limited to ten an hour from any number of addresses. That second limit lets someone who knows a username lock that account out for an hour. The unused `account_locked_until` field was removed.
 - **One licence question is open.** Under `docker-compose.yml` (PostgreSQL), `psycopg2` (LGPL-3.0-or-later, with an OpenSSL exception) is loaded in the same process as scapy (GPL-2.0-only). Whether an image containing both may be redistributed as one program has not been settled; nothing here is legal advice. The air-gapped compose file uses SQLite and never loads `psycopg2`.
-- **Nobody but the author has reviewed this.** No laboratory, lawyer or forensic science laboratory has checked the code, the validation or the Section 63 certificate. One outside review of the repository (Oct 2026) raised the points above; its findings and what was done are in [research/167](research/167_EXTERNAL_REVIEW.md). A blind audit on 31 Oct 2026 was made by a separate AI agent given only the public repository; it found real faults ([research/168](research/168_BLIND_AUDIT.md)) but it is not a human review either. Nor are the two that followed, also by AI: a second review of the public repository on 1 Nov and a field audit on 9 Nov. Their configuration and dependency findings were fixed; the ones that would change what the software decides, such as reuse of an exhibit number overwriting the sealed file and a lost key being regenerated silently, are listed in [research/170](research/170_MINOR_FIXES_FROM_REVIEW_AND_AUDIT.md) and are still open.
+- **Nobody but the author has reviewed this.** No laboratory, lawyer or forensic science laboratory has checked the code, the validation or the Section 63 certificate. One outside review of the repository (Oct 2026) raised the points above; its findings and what was done are in [research/167](research/167_EXTERNAL_REVIEW.md). A blind audit on 31 Oct 2026 was made by a separate AI agent given only the public repository; it found real faults ([research/168](research/168_BLIND_AUDIT.md)) but it is not a human review either. Nor are the two that followed, also by AI: a second review of the public repository on 1 Nov and a field audit on 9 Nov. Their configuration and dependency findings were fixed ([research/170](research/170_MINOR_FIXES_FROM_REVIEW_AND_AUDIT.md)), and so were the field audit's two that destroyed or falsely branded evidence, a reused exhibit number and a silently replaced key ([research/171](research/171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md)). Its other findings, such as certificate boxes ticked from fixed defaults and dismissed findings still printed in reports, are open.
 - **CERT-In's 6-hour rule is a reporting deadline, not a detection mandate**, and is deliberately *not* cited as justification for real-time alerting.
 
 ---

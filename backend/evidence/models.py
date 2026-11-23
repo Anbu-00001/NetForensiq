@@ -250,6 +250,11 @@ class EvidenceRecord(models.Model):
     # evidence/crypto.py for why that is the only workable choice.
     encrypted_at_rest = models.BooleanField(default=False)              # [GOOD PRACTICE]
     encryption_algorithm = models.CharField(max_length=60, blank=True)  # [GOOD PRACTICE]
+    # Which key sealed it: crypto.key_id(key), a hash of the key. Without it a
+    # wrong key and altered bytes look the same, and the wrong one was being
+    # recorded (field audit, F-02). Blank on exhibits sealed before 23 Nov 2026
+    # until migration 0013 or a successful check fills it in.
+    encryption_key_id = models.CharField(max_length=16, blank=True)
 
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.SEALED)
     last_verified_at = models.DateTimeField(null=True, blank=True)      # [STANDARD]
@@ -350,8 +355,10 @@ class EvidenceRecord(models.Model):
                  artefact that ever failed should not silently return to
                  'sealed' on a later pass;
           None   it could not be checked: the file could not be read (missing,
-                 permission denied, disk full while decrypting) or the
-                 decryption key is not configured. Status is left as it was.
+                 permission denied, disk full while decrypting), the
+                 decryption key is not configured, or the configured key is
+                 not the one the exhibit was sealed under. Status is left as
+                 it was, and `unchecked_reason` says which.
 
         Until 31 Oct 2026 every I/O error also set the sticky TAMPERED, so a
         passing permission problem, or a lab that had not yet restored its
@@ -360,7 +367,21 @@ class EvidenceRecord(models.Model):
         """
         from django.utils import timezone
 
+        from . import crypto
         from .crypto import EvidenceDecryptionError, EvidenceKeyMissing, readable
+
+        self.unchecked_reason = ''
+        if self.encrypted_at_rest and self.encryption_key_id:
+            key = crypto.load_key(create=False)
+            if key is not None and crypto.key_id(key) != self.encryption_key_id:
+                # Checked before decrypting: under the wrong key the tag fails
+                # exactly as it does on altered bytes (field audit, F-02).
+                sealed_under = ('an earlier key' if self.encryption_key_id == crypto.EARLIER_KEY
+                                else f'key {self.encryption_key_id}')
+                self.unchecked_reason = (
+                    f'the stored copy is sealed under {sealed_under}, not the '
+                    f'configured key {crypto.key_id(key)}')
+                return None, None
 
         try:
             # Decrypts first when the store is encrypted, so `computed` is
@@ -368,7 +389,11 @@ class EvidenceRecord(models.Model):
             # the value printed on the certificate.
             with readable(self.stored_path) as plaintext:
                 digests, _ = hash_file(plaintext, algorithms=('sha256',))
-        except (OSError, EvidenceKeyMissing):
+        except EvidenceKeyMissing:
+            self.unchecked_reason = 'no decryption key is configured'
+            return None, None
+        except OSError:
+            self.unchecked_reason = 'the stored copy could not be read'
             return None, None
         except EvidenceDecryptionError:
             # A failed authentication tag means the key is wrong or the bytes
@@ -381,9 +406,17 @@ class EvidenceRecord(models.Model):
         computed = digests['sha256']
         ok = (computed == self.sha256_hash)
         self.last_verified_at = timezone.now()
+        fields = ['last_verified_at', 'status']
         if not ok:
             self.status = self.Status.TAMPERED
-        self.save(update_fields=['last_verified_at', 'status'])
+        elif self.encrypted_at_rest and not self.encryption_key_id:
+            # It decrypted and matched, so the configured key is the one it was
+            # sealed under: record that, for the day the key goes missing.
+            key = crypto.load_key(create=False)
+            if key is not None and crypto.is_encrypted(self.stored_path):
+                self.encryption_key_id = crypto.key_id(key)
+                fields.append('encryption_key_id')
+        self.save(update_fields=fields)
         return ok, computed
 
     def recent_verification(self, max_age_seconds):
@@ -444,6 +477,10 @@ class CustodyEvent(models.Model):
         # evidence. That distinction is exactly the kind a defence counsel
         # probes, so the act is logged and the log says the hash is unchanged.
         ENCRYPTED = 'encrypted', 'Encrypted at rest'
+        # The store key was reported lost and replaced. Nothing about the
+        # exhibit changed, but it can no longer be decrypted here, and the
+        # log has to say why before anyone reads "not checked" as suspicious.
+        KEY_REPLACED = 'key_replaced', 'Store key replaced'
         # Another tool's output about this exhibit was filed beside it. That is a
         # movement in the record — the exhibit now has an opinion attached that
         # this system did not form — so it is logged, with the report's hash.

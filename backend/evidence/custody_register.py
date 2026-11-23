@@ -59,6 +59,7 @@ ACTION_WORDING = {
     CustodyEvent.Action.CERTIFICATE_ISSUED: 'Certificate under BSA 2023 s.63 issued',
     CustodyEvent.Action.PART_B_SIGNED: 'Certificate Part B countersigned by examiner',
     CustodyEvent.Action.CASE_LINKED: 'Associated with case record',
+    CustodyEvent.Action.KEY_REPLACED: 'Store encryption key replaced; earlier key reported lost',
 }
 
 
