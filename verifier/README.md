@@ -11,6 +11,10 @@ carried on a USB stick. It also runs from the command line:
 node nfverify.mjs package.nfcase.json --fingerprint "a1b2c3d4 e5f6a7b8 ..." exhibit.pcap
 ```
 
+> **Have a copy from before 29 Dec 2026? Replace it.** An older page lists a `log_gap` entry, which
+> marks a custody log found cut or altered, but does not fail the package for it. The current page's
+> SHA-256 is in [`dist/nfverify.html.sha256`](dist/nfverify.html.sha256).
+
 ## What the recipient is told
 
 | Check | Shown by |
