@@ -31,8 +31,9 @@ and finding that out mid-demo is unrecoverable.
 
 ## 2. Create the volumes
 
-Kept separate on purpose: the database can be reset without touching sealed
-exhibits.
+Two volumes, one record: `netforensiq_evidence` holds the sealed files and
+`netforensiq_db` holds what makes them evidence. Keep, copy and delete them
+together.
 
 ```bash
 docker volume create netforensiq_db
@@ -240,13 +241,32 @@ docker rm -f netforensiq              # remove the container; volumes survive
 docker exec -it netforensiq python manage.py shell
 ```
 
-Reset the case data but keep the sealed exhibits:
+**Start again from nothing.** This destroys every case, exhibit, custody log and key on this
+machine. There is no way to keep only the exhibits: `netforensiq_db` holds their recorded
+hashes and custody logs, the package-signing key and, unless you pass
+`EVIDENCE_ENCRYPTION_KEY`, the key that decrypts them. Remove that volume alone and the files
+left in `netforensiq_evidence` belong to no record and may never be readable again. (Until
+28 Dec 2026 this section said the opposite.)
+
+Copy both volumes first unless you are certain nothing on them is evidence. The copies
+include the keys, so store them as you would the evidence:
+
+```bash
+docker stop netforensiq
+mkdir -p backup && chmod 700 backup
+for v in netforensiq_db netforensiq_evidence; do
+  docker run --rm --user 0 --entrypoint tar -v "$v":/v:ro -v "$PWD/backup":/out netforensiq:1.1 \
+    -czf "/out/$v.tar.gz" -C /v .
+done
+ls -l backup        # two files, neither empty
+```
+
+If you pass `EVIDENCE_ENCRYPTION_KEY`, it is in neither copy; keep it separately. Then:
 
 ```bash
 docker rm -f netforensiq
-docker volume rm netforensiq_db
-docker volume create netforensiq_db
-# then repeat step 4
+docker volume rm netforensiq_db netforensiq_evidence
+# then repeat from step 2
 ```
 
 ---
