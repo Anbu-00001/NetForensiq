@@ -107,6 +107,10 @@
             "entry's hash does not fix which text belongs to which field");
         }
       }
+      // Written by NetForensiq when it found the log did not end where it should.
+      if (entry.action === 'log_gap') {
+        problems.push('entry #' + n + ' records a break in this log: ' + entry.detail);
+      }
       if (!HEX64.test(String(entry.entry_hash))) {
         problems.push('entry #' + n + ': entry_hash is not a SHA-256 digest');
       } else if (entryHash(evidenceId, entry) !== entry.entry_hash) {

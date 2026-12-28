@@ -223,7 +223,9 @@ class EvidenceRecord(models.Model):
     """
 
     class Status(models.TextChoices):
-        SEALED = 'sealed', 'Sealed — hash verified'
+        # Not "hash verified": the status says nothing about when that was last
+        # checked. last_verified_at does, and is shown beside it.
+        SEALED = 'sealed', 'Sealed'
         TAMPERED = 'tampered', 'Integrity check FAILED'
         ARCHIVED = 'archived', 'Archived'
 
@@ -460,7 +462,10 @@ class CustodyEvent(models.Model):
     class Action(models.TextChoices):
         ACQUIRED = 'acquired', 'Acquired / Seized'
         HASHED = 'hashed', 'Hash computed'
-        VERIFIED = 'verified', 'Integrity verified'
+        # Covers every outcome: matched, failed, or could not be checked. The
+        # entry's detail says which, so the label must not. It used to read
+        # "Integrity verified" and was printed on certificates beside failures.
+        VERIFIED = 'verified', 'Integrity check'
         ANALYSED = 'analysed', 'Analysed'
         VIEWED = 'viewed', 'Viewed'
         EXPORTED = 'exported', 'Exported'
@@ -485,6 +490,9 @@ class CustodyEvent(models.Model):
         # movement in the record — the exhibit now has an opinion attached that
         # this system did not form — so it is logged, with the report's hash.
         REPORT_ATTACHED = 'report_attached', 'Third-party report attached'
+        # Written by record_custody itself when the log does not end where its
+        # CustodyHead says it should. A log holding one never verifies again.
+        LOG_GAP = 'log_gap', 'Break in the custody log found'
 
     evidence = models.ForeignKey(
         EvidenceRecord, on_delete=models.CASCADE, related_name='custody_events',
@@ -558,7 +566,8 @@ class CustodyHead(models.Model):
     log still re-derives link by link. A blind audit (31 Oct 2026, M3) did
     exactly that and the chain still verified. This row is written in the
     same transaction as every append, and verify_custody_chain compares the
-    log with it.
+    log with it. So does record_custody before it appends: a mismatch becomes a
+    permanent LOG_GAP entry instead of being overwritten.
 
     What it does not cover: someone who can write to the database can change
     this row too. The anchor outside the database is the head hash printed on

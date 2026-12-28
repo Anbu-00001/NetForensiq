@@ -8,7 +8,7 @@ import Sidebar from '../components/layout/Sidebar';
 import ClassificationBanner, { BANNER_HEIGHT } from '../components/layout/ClassificationBanner';
 import TopBar from '../components/layout/TopBar';
 import {
-  listEvidence, getCustodyChain, verifyEvidence, unwrap, formatBytes,
+  listEvidence, getEvidence, getCustodyChain, verifyEvidence, unwrap, formatBytes,
   downloadCasePackage,
   listCertificates, issueCertificate, signCertificatePartB, downloadCertificatePdf,
 } from '../services/forensics';
@@ -17,10 +17,31 @@ import { describeError } from '../services/api';
 import { GUJARATI } from '../i18n/gujarati';
 
 const STATUS_STYLE = {
-  sealed: { color: '#1B6E3C', label: 'Sealed — hash verified' },
+  // Not "hash verified": the status does not say when the hash was last checked.
+  // The line under the exhibit number does.
+  sealed: { color: '#1B6E3C', label: 'Sealed' },
   tampered: { color: '#B3261E', label: 'INTEGRITY FAILED' },
   archived: { color: '#5F656D', label: 'Archived' },
 };
+
+/**
+ * What to tell the officer about a check they just asked for. `verified` has
+ * three values, and null (not checked) must never look like a pass.
+ */
+function describeCheck(result) {
+  if (result.verified === true) {
+    return result.status === 'tampered'
+      ? { severity: 'warning', text: 'The stored copy matches its sealed SHA-256 now, but an earlier check failed, so the exhibit stays marked.' }
+      : { severity: 'success', text: 'Checked just now: the stored copy matches its sealed SHA-256.' };
+  }
+  if (result.verified === false) {
+    return { severity: 'error', text: 'The stored copy does NOT match its sealed SHA-256.' };
+  }
+  return {
+    severity: 'warning',
+    text: `Not checked: ${result.unchecked_reason || 'the stored copy could not be read'}. This is not a pass.`,
+  };
+}
 
 function Hash({ label, value }) {
   return (
@@ -44,7 +65,7 @@ function Hash({ label, value }) {
  * in charge of the device AND an expert, so a certificate signed by one
  * account is incomplete and is shown as a draft until countersigned.
  */
-function CertificatePanel({ record, certificates, onChanged, canAct }) {
+function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [expert, setExpert] = useState({ name: '', designation: '', qualification: '' });
@@ -61,6 +82,9 @@ function CertificatePanel({ record, certificates, onChanged, canAct }) {
       await onChanged();
     } catch (e) {
       setError(e?.response?.data?.detail ?? 'Request failed');
+      // A refusal can mean the integrity check failed and the exhibit is now
+      // marked altered; without this the card would go on saying "Sealed".
+      await onRefused();
     } finally {
       setBusy('');
     }
@@ -220,6 +244,7 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
   const [chain, setChain] = useState(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [check, setCheck] = useState(null);
   // Falling back to STATUS_STYLE.archived labelled an unrecognised integrity
   // state with the definite word "Archived". Mislabelling an exhibit's
   // integrity is the one thing this page must never do quietly.
@@ -236,12 +261,40 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
 
   const runVerify = async () => {
     setBusy(true);
+    setCheck(null);
     try {
       const result = await verifyEvidence(record.id);
-      onUpdated({ ...record, status: result.status });
+      onUpdated({
+        ...record, status: result.status, last_verified_at: result.last_verified_at,
+      });
+      setCheck(describeCheck(result));
+    } catch (err) {
+      setCheck({
+        severity: 'error',
+        text: `The check did not complete, so nothing is known about this exhibit's integrity now. ${describeError(err)}`,
+      });
+      setBusy(false);
+      return;
+    }
+    try {
       setChain(await getCustodyChain(record.id));
+    } catch {
+      // The check itself succeeded and is shown. Drop the stale log so that
+      // opening it fetches it again.
+      setChain(null);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const refreshRecord = async () => {
+    try {
+      onUpdated(await getEvidence(record.id));
+    } catch {
+      setCheck({
+        severity: 'warning',
+        text: 'This exhibit\'s current status could not be read. Reload the page before relying on it.',
+      });
     }
   };
 
@@ -299,6 +352,7 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
           </Button>
         </Box>
 
+        {check && <Alert severity={check.severity} sx={{ mb: 1.5, fontSize: 12 }}>{check.text}</Alert>}
         {exportError && <Alert severity="error" sx={{ mb: 1.5, fontSize: 12 }}>{exportError}</Alert>}
         {exported && (
           <Alert severity="info" sx={{ mb: 1.5, fontSize: 12 }}>
@@ -315,6 +369,9 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
         <Typography sx={{ fontSize: 12.5, color: '#5A6068', mb: 1.5 }}>
           {record.original_filename} · {formatBytes(record.file_size_bytes)}
           {record.case_reference ? ` · case ${record.case_reference}` : ''}
+          {record.status === 'sealed' && (record.last_verified_at
+            ? ` · hash last matched ${new Date(record.last_verified_at).toLocaleString()}`
+            : ' · no hash check recorded')}
         </Typography>
 
         {/*
@@ -351,6 +408,7 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
           record={record}
           certificates={certificates}
           onChanged={onCertificatesChanged}
+          onRefused={refreshRecord}
           canAct={canAct}
         />
 

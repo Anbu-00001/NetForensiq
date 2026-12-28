@@ -593,6 +593,51 @@ test.describe('failures are visible, not silent', () => {
     await expect(page.getByText(/beacon_min_connections/).first()).toBeVisible();
   });
 
+  // The register is the page that must never overstate an exhibit's integrity.
+  // Each answer is supplied here, because a healthy store gives only a pass.
+  const reverify = async (page, answer) => {
+    await page.route(`${API_BASE}/evidence/*/verify/`, answer);
+    await page.goto('/evidence');
+    await expect(page.getByText(/hash verified/i)).toHaveCount(0);
+    await page.getByRole('button', { name: /Re-verify integrity/i }).first().click();
+  };
+
+  test('a check that could not be made is not shown as a pass', async ({ page }) => {
+    await reverify(page, (route) => route.fulfill({
+      json: {
+        verified: null, status: 'sealed', last_verified_at: null,
+        unchecked_reason: 'no decryption key is configured',
+      },
+    }));
+    await expect(page.getByText(/Not checked: no decryption key is configured\. This is not a pass/))
+      .toBeVisible();
+    await expect(page.getByText(/matches its sealed SHA-256/)).toHaveCount(0);
+  });
+
+  test('a check that fails to complete says so', async ({ page }) => {
+    await reverify(page, (route) => route.fulfill({ status: 500, json: {} }));
+    await expect(page.getByText(/The check did not complete/)).toBeVisible();
+    await expect(page.getByText(/matches its sealed SHA-256/)).toHaveCount(0);
+  });
+
+  test('a certificate refused over an altered exhibit marks the exhibit', async ({ page }) => {
+    const [exhibit] = rows(await (async () => {
+      await page.goto('/evidence');
+      return apiGet(page, 'evidence/');
+    })());
+    await page.route(`${API_BASE}/evidence/*/certificate/`, (route) => route.fulfill({
+      status: 409, json: { detail: 'Refusing to certify: integrity check failed' },
+    }));
+    await page.route(`${API_BASE}/evidence/${exhibit.id}/`, (route) => route.fulfill({
+      json: { ...exhibit, status: 'tampered' },
+    }));
+    await expect(page.getByText('INTEGRITY FAILED', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: /Issue certificate/i }).first().click();
+    await page.getByPlaceholder('Your name').first().fill('R. Patel');
+    await page.getByRole('button', { name: /Affirm and sign Part A/i }).first().click();
+    await expect(page.getByText('INTEGRITY FAILED', { exact: true })).toBeVisible();
+  });
+
   test('a deep link into a filtered view works on first load', async ({ page }) => {
     const findings = rows(await apiGet(page, 'detections/'));
     test.skip(findings.length === 0, 'no findings seeded');

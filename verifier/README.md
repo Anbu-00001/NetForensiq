@@ -18,6 +18,7 @@ node nfverify.mjs package.nfcase.json --fingerprint "a1b2c3d4 e5f6a7b8 ..." exhi
 | The package has not been changed since it was signed | Ed25519 signature over the exact manifest text |
 | Every custody entry still hashes to what is recorded | each of the entry hashes is recomputed |
 | No entry was removed from the middle, reordered, or cut off the end | numbering, `previous_hash` links, entry count and head hash |
+| The laboratory's system never found the log cut or altered before export | a `log_gap` entry, which it writes when it does, fails the package |
 | A certificate does not certify a different hash from its exhibit | compared per certificate |
 | The file in the recipient's hand is the exhibit, or the certificate PDF, the package describes | the file is hashed in the page (SHA-256, SHA-1, MD5) and matched |
 
@@ -93,7 +94,7 @@ cd backend && python manage.py test evidence.tests_case_package evidence.tests_c
   `"abc"` for SHA-256, SHA-1 and MD5.
 * **Streaming.** Hashes of 0, 1, 55, 56, 64 bytes and either side of the 4 MiB chunk
   boundary equal Node's own.
-* **Two implementations that must agree.** Python builds 20 packages — good, edited,
+* **Two implementations that must agree.** Python builds 21 packages — good, edited,
   re-signed, forged, truncated, reordered, with fields re-split around a `|`, with a removed middle entry, with a mismatched
   certificate — and runs its verifier; the page's JavaScript must give the same verdict,
   the same checks, in the same order, with the same wording. Then JavaScript signs and

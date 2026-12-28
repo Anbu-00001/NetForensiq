@@ -142,6 +142,8 @@ export const listEvidence = () =>
 export const getCustodyChain = (id) =>
   api.get(`/evidence/${id}/custody/`).then((r) => r.data);
 
+export const getEvidence = (id) => api.get(`/evidence/${id}/`).then((r) => r.data);
+
 export const verifyEvidence = (id) =>
   api.post(`/evidence/${id}/verify/`).then((r) => r.data);
 

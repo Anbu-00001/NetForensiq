@@ -416,6 +416,23 @@ def _hash_report(certificate, styles):
     return flow
 
 
+def _movement(event, styles):
+    """
+    What was done, with the entry's own words under it.
+
+    The label alone is not enough: an integrity check is stored under one action
+    whether it matched, failed or could not be made, and only the detail says
+    which. Until 28 Dec 2026 this column printed the label alone, so a failed
+    check read "Integrity verified" on the certificate.
+    """
+    detail = event.detail or ('Outcome not recorded'
+                              if event.action == event.Action.VERIFIED else '')
+    text = f"<b>{_e(event.get_action_display())}</b>"
+    if detail:
+        text += f"<br/>{_e(detail)}"
+    return Paragraph(text, styles['field'])
+
+
 def _custody_annexure(certificate, styles):
     """
     ANNEXURE 2 — the custody chain.
@@ -439,14 +456,14 @@ def _custody_annexure(certificate, styles):
         ),
     ]
 
-    header = ['#', 'Action', 'Officer', 'Timestamp (IST)', 'Entry hash (first 16)']
+    header = ['#', 'Action and recorded detail', 'Officer', 'Timestamp (IST)', 'Entry hash (first 16)']
     body: list[list[Flowable]] = [[
         Paragraph(f"<b>{h}</b>", styles['field']) for h in header
     ]]
     for event in evidence.custody_events.order_by('sequence'):
         body.append([
             Paragraph(str(event.sequence), styles['field']),
-            Paragraph(_e(event.get_action_display()), styles['field']),
+            _movement(event, styles),
             Paragraph(
                 # No actor means the entry was made by an automated step with
                 # no officer attached. Printing "system" put a placeholder
@@ -465,7 +482,13 @@ def _custody_annexure(certificate, styles):
             Paragraph(event.entry_hash[:16], styles['mono']),
         ])
 
-    table = Table(body, colWidths=[10 * mm, 38 * mm, 34 * mm, 42 * mm, 46 * mm], repeatRows=1)
+    # An entry's text has no length limit, and a row taller than the page would
+    # stop the certificate from being produced, so a long one may be split. Only
+    # then: splitting repeats the header mid-page, which short rows do not need.
+    # 1,200 wide capitals already overflow a page; 400 take about a third of one.
+    longest = max((len(e.detail) for e in evidence.custody_events.all()), default=0)
+    table = Table(body, colWidths=[8 * mm, 72 * mm, 28 * mm, 28 * mm, 34 * mm],
+                  repeatRows=1, splitInRow=int(longest > 400))
     table.setStyle(TableStyle([
         ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#999999')),
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#E8E8E8')),

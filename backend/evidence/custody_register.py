@@ -51,7 +51,8 @@ SIGNATURE_COLUMN = 'Signature of officer making the entry'
 ACTION_WORDING = {
     CustodyEvent.Action.ACQUIRED: 'Seized / taken into custody',
     CustodyEvent.Action.HASHED: 'Hash value computed and recorded',
-    CustodyEvent.Action.VERIFIED: 'Integrity re-verified against recorded hash',
+    # The outcome is in the reason column; this names only what was done.
+    CustodyEvent.Action.VERIFIED: 'Integrity checked against recorded hash',
     CustodyEvent.Action.ANALYSED: 'Examined',
     CustodyEvent.Action.VIEWED: 'Accessed for viewing',
     CustodyEvent.Action.EXPORTED: 'Copy exported',
@@ -60,6 +61,7 @@ ACTION_WORDING = {
     CustodyEvent.Action.PART_B_SIGNED: 'Certificate Part B countersigned by examiner',
     CustodyEvent.Action.CASE_LINKED: 'Associated with case record',
     CustodyEvent.Action.KEY_REPLACED: 'Store encryption key replaced; earlier key reported lost',
+    CustodyEvent.Action.LOG_GAP: 'Break in this register found',
 }
 
 

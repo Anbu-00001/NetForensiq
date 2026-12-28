@@ -302,7 +302,12 @@ SIGNING_KEY_FILE = Path(os.getenv('SIGNING_KEY_FILE', BASE_DIR / '.signing.key')
 # the default that key lands in the project root, where it is one `git add .`
 # away from being published — and it protects nothing, because every test
 # database is thrown away. So tests get a disposable one.
-if 'test' in sys.argv:
+#
+# Only the subcommand counts. `'test' in sys.argv` also matched an argument such
+# as `import_pcap x.pcap --case test`, which sealed a real exhibit into the
+# temporary store below and deleted it when the command ended.
+is_testing = sys.argv[1:2] == ['test']
+if is_testing:
     EVIDENCE_KEY_FILE = Path(tempfile.gettempdir()) / 'netforensiq-test.key'
     SIGNING_KEY_FILE = Path(tempfile.gettempdir()) / 'netforensiq-test-signing.key'
 
@@ -372,8 +377,6 @@ CORS_ALLOWED_ORIGINS = [
 _extra_origins = os.getenv('CORS_EXTRA_ORIGINS', '')
 if _extra_origins:
     CORS_ALLOWED_ORIGINS += [o.strip() for o in _extra_origins.split(',') if o.strip()]
-
-is_testing = 'test' in sys.argv
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (

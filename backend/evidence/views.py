@@ -25,8 +25,8 @@ from .certificate_pdf import render_certificate_pdf
 from .custody_register import build_register
 from .models import Case, CaseAssignment, CustodyEvent, EvidenceRecord, Section63Certificate
 from .service import (
-    issue_certificate, link_evidence_to_case, record_custody, sign_part_b,
-    verify_custody_chain,
+    IntegrityRefused, integrity_detail, issue_certificate, link_evidence_to_case,
+    record_custody, sign_part_b, verify_custody_chain,
 )
 
 
@@ -34,6 +34,18 @@ from .service import (
 def _seal_word(ok):
     """One word for a three-valued seal check, for logs and custody text."""
     return {True: 'intact', False: 'FAILED', None: 'NOT CHECKED'}[ok]
+
+
+def _audit_refusal(request, record, exc):
+    """Audit a certificate refused by its integrity check, as the Verify button would."""
+    if isinstance(exc, IntegrityRefused):
+        log_action(
+            request, AuditLog.Action.VERIFY_EVIDENCE, user=request.user,
+            username_attempted=request.user.username,
+            detail=(f'Verified {record.exhibit_number}: {_seal_word(exc.outcome)}; '
+                    'the certificate was refused'),
+        )
+
 
 class CustodyEventSerializer(ModelSerializer):
     actor_username = CharField(source='actor.username', read_only=True, default=None)
@@ -477,16 +489,9 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
         record = self.get_object()
         ok, computed = record.verify()
 
-        if ok is None:
-            detail = ('Integrity NOT CHECKED: '
-                      + (record.unchecked_reason or 'the stored copy could not be read'))
-        elif ok:
-            detail = 'Integrity verified'
-        else:
-            detail = f'INTEGRITY FAILED — computed {computed}'
         record_custody(
             record, CustodyEvent.Action.VERIFIED, actor=request.user,
-            detail=detail,
+            detail=integrity_detail(record, ok, computed),
             actor_ip=get_client_ip(request),
         )
         log_action(
@@ -500,6 +505,8 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
             'expected_sha256': record.sha256_hash,
             'computed_sha256': computed,
             'status': record.status,
+            'unchecked_reason': record.unchecked_reason if ok is None else '',
+            'last_verified_at': record.last_verified_at,
         })
 
     @action(detail=True, methods=['get'])
@@ -571,6 +578,7 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
                 actor_ip=get_client_ip(request),
             )
         except ValueError as exc:
+            _audit_refusal(request, record, exc)
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
 
         log_action(
@@ -619,6 +627,7 @@ class CertificateViewSet(viewsets.ReadOnlyModelViewSet):
                 actor_ip=get_client_ip(request),
             )
         except ValueError as exc:
+            _audit_refusal(request, certificate.evidence, exc)
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
 
         log_action(

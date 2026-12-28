@@ -312,6 +312,9 @@ def chain_problems(evidence_id, custody):
                 problems.append(
                     f"entry #{n}: {field} contains '|', so the entry's hash does not "
                     'fix which text belongs to which field')
+        if entry.get('action') == CustodyEvent.Action.LOG_GAP:
+            problems.append(
+                f'entry #{n} records a break in this log: {entry.get("detail")}')
         if not _HEX64.match(str(entry.get('entry_hash', ''))):
             problems.append(f'entry #{n}: entry_hash is not a SHA-256 digest')
         elif entry_hash(evidence_id, entry) != entry['entry_hash']:

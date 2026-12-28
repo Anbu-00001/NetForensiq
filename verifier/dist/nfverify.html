@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-P2W0qFtUn0o0f8KxFMsNJAbYAemuvj7rnsFvAf3d6JI='; style-src 'sha256-kT4XlY1jhefQo/5GSNeeWv4Oux8xo+SHPfqB7kOk6w4='; connect-src 'none'; img-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YxdoK9+trm7uUzwVCX0XPpsePinr+97HmXLeppfot0k='; style-src 'sha256-kT4XlY1jhefQo/5GSNeeWv4Oux8xo+SHPfqB7kOk6w4='; connect-src 'none'; img-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'">
 <title>NetForensiq case package verifier</title>
 <style>:root {
   --ink: #111315; --soft: #2b3138; --muted: #5a6068; --rule: #e2e5e9;
@@ -2617,6 +2617,10 @@ beside it, so you can check the checker.</footer>
           problems.push('entry #' + n + ': ' + NO_PIPE_FIELDS[f] + " contains '|', so the " +
             "entry's hash does not fix which text belongs to which field");
         }
+      }
+      // Written by NetForensiq when it found the log did not end where it should.
+      if (entry.action === 'log_gap') {
+        problems.push('entry #' + n + ' records a break in this log: ' + entry.detail);
       }
       if (!HEX64.test(String(entry.entry_hash))) {
         problems.push('entry #' + n + ': entry_hash is not a SHA-256 digest');

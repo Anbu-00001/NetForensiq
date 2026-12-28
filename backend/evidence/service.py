@@ -48,6 +48,69 @@ def _valid_ip(value):
         return None
 
 
+class IntegrityRefused(ValueError):
+    """
+    A certificate was refused because the exhibit's integrity check failed or
+    could not be made. By the time this is raised the outcome is on record.
+    """
+
+    def __init__(self, message, outcome):
+        super().__init__(message)
+        self.outcome = outcome      # False: altered. None: not checked.
+
+
+def integrity_detail(evidence, ok, computed):
+    """The words a custody entry uses for the result of evidence.verify()."""
+    if ok is None:
+        return ('Integrity NOT CHECKED: '
+                + (evidence.unchecked_reason or 'the stored copy could not be read'))
+    if ok:
+        return 'Integrity verified'
+    return f'INTEGRITY FAILED — computed {computed}'
+
+
+def _require_intact(evidence, refusal, actor=None, actor_ip=None):
+    """
+    Check the exhibit now; raise IntegrityRefused unless it matches.
+
+    Must run outside the transaction that does the certifying. Until 28 Dec
+    2026 it ran inside, so raising rolled back the TAMPERED status verify() had
+    just saved, and an exhibit found altered went on reading as sealed with
+    nothing in its log. A result other than a match is entered in the custody
+    log before the refusal.
+    """
+    ok, computed = evidence.verify()
+    if ok:
+        return
+    record_custody(
+        evidence, CustodyEvent.Action.VERIFIED, actor=actor, actor_ip=actor_ip,
+        detail=f'{integrity_detail(evidence, ok, computed)}. {refusal}',
+    )
+    if ok is None:
+        raise IntegrityRefused(
+            f"{refusal}: "
+            f"{evidence.unchecked_reason or 'the stored copy could not be read'}, "
+            f"so its integrity was not checked", ok)
+    raise IntegrityRefused(
+        f"{refusal}: integrity check failed "
+        f"(expected {evidence.sha256_hash}, computed {computed})", ok)
+
+
+def _end_of_log_discrepancy(head, previous):
+    """How the log's last entry differs from its recorded end, or '' if it does not."""
+    count = previous.sequence if previous else 0
+    last_hash = previous.entry_hash if previous else ''
+    if head.entry_count == count and head.head_hash == last_hash:
+        return ''
+    if not head.entry_count:
+        recorded = 'no end was recorded for it'
+    else:
+        recorded = f'its recorded end was entry #{head.entry_count}, hash {head.head_hash}'
+    found = f'ended at entry #{count}, hash {last_hash}' if previous else 'was empty'
+    return (f'The custody log {found}, but {recorded}. Entries were removed, added or '
+            f'replaced outside the application before this point')
+
+
 @transaction.atomic
 def record_custody(evidence, action, actor=None, detail='', actor_ip=None):
     """
@@ -58,10 +121,27 @@ def record_custody(evidence, action, actor=None, detail='', actor_ip=None):
     CustodyHead row is locked first and moved to the new entry in the same
     transaction, so two appends cannot take the same sequence number and the
     recorded end of the log always matches its last entry.
+
+    If the log does not end where the head says it should, a LOG_GAP entry
+    saying so goes in first. Appending without looking used to move the head to
+    the new entry, which hid the removal of whatever came before it (audit of
+    28 Dec 2026). verify_custody_chain and both package verifiers fail a log
+    that holds a LOG_GAP entry, so the mark is permanent; removing it is itself
+    a removal from the end, and is marked again.
     """
     head, _ = CustodyHead.objects.select_for_update().get_or_create(evidence=evidence)
     previous = evidence.custody_events.order_by('-sequence').first()
 
+    discrepancy = _end_of_log_discrepancy(head, previous)
+    if discrepancy:
+        previous = _append_custody(
+            evidence, head, previous, CustodyEvent.Action.LOG_GAP, detail=discrepancy)
+    return _append_custody(evidence, head, previous, action,
+                           actor=actor, detail=detail, actor_ip=actor_ip)
+
+
+def _append_custody(evidence, head, previous, action, actor=None, detail='', actor_ip=None):
+    """Write one entry after `previous` and move the head to it. For record_custody."""
     event = CustodyEvent(
         evidence=evidence,
         sequence=(previous.sequence + 1) if previous else 1,
@@ -109,6 +189,8 @@ def verify_custody_chain(evidence):
                 problems.append(
                     f"entry #{event.sequence}: {field} contains '|', so the entry's hash "
                     'does not fix which text belongs to which field')
+        if event.action == CustodyEvent.Action.LOG_GAP:
+            problems.append(f'entry #{event.sequence} records a break in this log: {event.detail}')
         expected_previous = event.entry_hash
         last_sequence = event.sequence
 
@@ -369,7 +451,6 @@ def ingest_evidence(
         raise
 
 
-@transaction.atomic
 def issue_certificate(
     evidence,
     session=None,
@@ -384,25 +465,15 @@ def issue_certificate(
     Issue a s.63 certificate over an exhibit.
 
     Integrity is re-verified first: certifying a hash we have not just checked
-    would defeat the purpose. A failed check raises rather than producing a
-    certificate that asserts something untrue.
+    would defeat the purpose. A failed check is recorded and raises rather than
+    producing a certificate that asserts something untrue.
 
-    All or nothing: the certificate row, its custody entry and the rendered
+    After that, all or nothing: the certificate row, its custody entry and the rendered
     document are one transaction. A render that failed used to leave a
     certificate with no document and a custody entry saying one was issued.
     """
-    ok, computed = evidence.verify()
-    if ok is None:
-        raise ValueError(
-            f"Refusing to certify {evidence.exhibit_number}: "
-            f"{evidence.unchecked_reason or 'the stored copy could not be read'}, "
-            f"so its integrity was not checked"
-        )
-    if not ok:
-        raise ValueError(
-            f"Refusing to certify {evidence.exhibit_number}: integrity check failed "
-            f"(expected {evidence.sha256_hash}, computed {computed})"
-        )
+    _require_intact(evidence, f'Refusing to certify {evidence.exhibit_number}',
+                    actor=part_a_user or part_b_user, actor_ip=actor_ip)
 
     prefix = getattr(settings, 'CERTIFICATE_PREFIX', 'S63')
     reference = f"{prefix}-{timezone.now():%Y%m%d}-{uuid.uuid4().hex[:6].upper()}"
@@ -414,41 +485,42 @@ def issue_certificate(
         evidence.device_identifier,
     ]))
 
-    certificate = Section63Certificate.objects.create(
-        evidence=evidence,
-        session=session,
-        reference=reference,
-        part_a_user=part_a_user,
-        part_a_name=part_a_name or getattr(part_a_user, 'get_full_name', lambda: '')() or getattr(part_a_user, 'username', ''),
-        part_a_designation=part_a_designation,
-        part_a_organisation=part_a_organisation,
-        part_a_address=part_a_address,
-        part_a_relationship=evidence.custodian_relationship,
-        part_a_signed_at=timezone.now() if part_a_user else None,
-        part_b_user=part_b_user,
-        part_b_name=part_b_name or getattr(part_b_user, 'username', ''),
-        part_b_designation=part_b_designation,
-        part_b_organisation=part_b_organisation,
-        part_b_qualification=part_b_qualification,
-        part_b_signed_at=timezone.now() if part_b_user else None,
-        certified_sha256=evidence.sha256_hash,
-        certified_md5=evidence.md5_hash,
-        certified_sha1=evidence.sha1_hash,
-        device_description=device_description,
-        findings_summary=findings_summary,
-    )
+    with transaction.atomic():
+        certificate = Section63Certificate.objects.create(
+            evidence=evidence,
+            session=session,
+            reference=reference,
+            part_a_user=part_a_user,
+            part_a_name=part_a_name or getattr(part_a_user, 'get_full_name', lambda: '')() or getattr(part_a_user, 'username', ''),
+            part_a_designation=part_a_designation,
+            part_a_organisation=part_a_organisation,
+            part_a_address=part_a_address,
+            part_a_relationship=evidence.custodian_relationship,
+            part_a_signed_at=timezone.now() if part_a_user else None,
+            part_b_user=part_b_user,
+            part_b_name=part_b_name or getattr(part_b_user, 'username', ''),
+            part_b_designation=part_b_designation,
+            part_b_organisation=part_b_organisation,
+            part_b_qualification=part_b_qualification,
+            part_b_signed_at=timezone.now() if part_b_user else None,
+            certified_sha256=evidence.sha256_hash,
+            certified_md5=evidence.md5_hash,
+            certified_sha1=evidence.sha1_hash,
+            device_description=device_description,
+            findings_summary=findings_summary,
+        )
 
-    record_custody(
-        evidence, CustodyEvent.Action.CERTIFICATE_ISSUED,
-        actor=part_b_user or part_a_user,
-        detail=f"Certificate {reference} issued", actor_ip=actor_ip,
-    )
+        record_custody(
+            evidence, CustodyEvent.Action.CERTIFICATE_ISSUED,
+            actor=part_b_user or part_a_user,
+            detail=f"Certificate {reference} issued", actor_ip=actor_ip,
+        )
 
-    # Imported here rather than at module scope: certificate_pdf reads the
-    # custody chain back through this module, and a top-level import would
-    # close the cycle.
-    from .certificate_pdf import render_certificate_pdf
-    render_certificate_pdf(certificate)
+        # Imported here rather than at module scope: certificate_pdf reads the
+        # custody chain back through this module, and a top-level import would
+        # close the cycle.
+        from .certificate_pdf import render_certificate_pdf
+        render_certificate_pdf(certificate)
 
     return certificate
 
@@ -488,7 +560,6 @@ def _is_examiner_for(user, evidence):
     ).exists()
 
 
-@transaction.atomic
 def sign_part_b(certificate, user, name='', designation='', organisation='',
                 qualification='', actor_ip=None):
     """
@@ -539,36 +610,27 @@ def sign_part_b(certificate, user, name='', designation='', organisation='',
             f"as its examiner."
         )
 
-    ok, computed = certificate.evidence.verify()
-    if ok is None:
-        raise ValueError(
-            f"Refusing to countersign {certificate.reference}: "
-            f"{certificate.evidence.unchecked_reason or 'the stored copy could not be read'}, "
-            f"so its integrity was not checked"
+    _require_intact(certificate.evidence, f'Refusing to countersign {certificate.reference}',
+                    actor=user, actor_ip=actor_ip)
+
+    with transaction.atomic():
+        certificate.part_b_user = user
+        certificate.part_b_name = name or getattr(user, 'username', '')
+        certificate.part_b_designation = designation
+        certificate.part_b_organisation = organisation
+        certificate.part_b_qualification = qualification
+        certificate.part_b_signed_at = timezone.now()
+        certificate.save(update_fields=[
+            'part_b_user', 'part_b_name', 'part_b_designation',
+            'part_b_organisation', 'part_b_qualification', 'part_b_signed_at',
+        ])
+
+        record_custody(
+            certificate.evidence, CustodyEvent.Action.PART_B_SIGNED, actor=user,
+            detail=f"Certificate {certificate.reference} Part B signed by {certificate.part_b_name}",
+            actor_ip=actor_ip,
         )
-    if not ok:
-        raise ValueError(
-            f"Refusing to countersign {certificate.reference}: integrity check failed "
-            f"(expected {certificate.evidence.sha256_hash}, computed {computed})"
-        )
 
-    certificate.part_b_user = user
-    certificate.part_b_name = name or getattr(user, 'username', '')
-    certificate.part_b_designation = designation
-    certificate.part_b_organisation = organisation
-    certificate.part_b_qualification = qualification
-    certificate.part_b_signed_at = timezone.now()
-    certificate.save(update_fields=[
-        'part_b_user', 'part_b_name', 'part_b_designation',
-        'part_b_organisation', 'part_b_qualification', 'part_b_signed_at',
-    ])
-
-    record_custody(
-        certificate.evidence, CustodyEvent.Action.PART_B_SIGNED, actor=user,
-        detail=f"Certificate {certificate.reference} Part B signed by {certificate.part_b_name}",
-        actor_ip=actor_ip,
-    )
-
-    from .certificate_pdf import render_certificate_pdf
-    render_certificate_pdf(certificate)
+        from .certificate_pdf import render_certificate_pdf
+        render_certificate_pdf(certificate)
     return certificate

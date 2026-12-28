@@ -106,6 +106,16 @@ class CrossLanguageTests(PackageFixture, TestCase):
             m['exhibits'][0]['custody']['head_hash'] = 'f' * 64
         cases['forged-bad-head'] = (self.forge(break_head), '')
 
+        def record_a_break(m):
+            # Correctly hashed, so only the action says the log was cut.
+            custody = m['exhibits'][0]['custody']
+            last = custody['events'][-1]
+            last['action'] = CustodyEvent.Action.LOG_GAP
+            last['detail'] = 'The custody log ended at entry #1'
+            last['entry_hash'] = case_package.entry_hash(m['exhibits'][0]['evidence_id'], last)
+            custody['head_hash'] = last['entry_hash']
+        cases['forged-log-break'] = (self.forge(record_a_break), '')
+
         def bad_hash(m):
             m['exhibits'][0]['sha256'] = 'not-a-digest'
         cases['forged-bad-sha256'] = (self.forge(bad_hash), '')
@@ -167,6 +177,7 @@ class CrossLanguageTests(PackageFixture, TestCase):
         self.assertFalse(outcomes['forged-vs-real-fingerprint'])  # ...until the fingerprint is known
         self.assertFalse(outcomes['forged-altered-entry'])
         self.assertFalse(outcomes['forged-resplit-fields'])
+        self.assertFalse(outcomes['forged-log-break'])
         self.assertFalse(outcomes['edited-signed-text'])
         self.assertGreaterEqual(sum(1 for ok in outcomes.values() if ok), 4)
         self.assertGreaterEqual(sum(1 for ok in outcomes.values() if not ok), 10)
