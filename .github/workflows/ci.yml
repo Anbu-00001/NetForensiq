@@ -60,6 +60,30 @@ jobs:
       - run: node --test test/core.test.mjs test/reproducible.test.mjs
         working-directory: verifier
 
+  # The bundle could not be built from 2 Oct to 28 Dec 2026 and nobody noticed,
+  # and it would have carried the evidence and signing keys (research/172). The
+  # keys planted here are dummies.
+  offline-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: |
+          echo DUMMY > backend/.evidence.key
+          echo DUMMY > backend/.signing.key
+          mkdir -p backend/updates backend/backups
+          echo '{}' > backend/updates/trusted_publishers.json
+          echo DUMMY > backend/backups/old.sqlite3
+          ./scripts/build_offline_bundle.sh "$RUNNER_TEMP/bundle"
+          tar -tzf "$RUNNER_TEMP"/bundle/*.tar.gz > "$RUNNER_TEMP/files.txt"
+          grep -q 'backend/manage.py$' "$RUNNER_TEMP/files.txt"
+          ! grep -E '\.key$|\.sqlite3|/backend/(updates|backups)/' "$RUNNER_TEMP/files.txt"
+
   dependencies:
     runs-on: ubuntu-latest
     # Informational: a new advisory should be seen, not stop an unrelated change.

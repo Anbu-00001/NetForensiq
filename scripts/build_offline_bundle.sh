@@ -130,14 +130,14 @@ ok "$(find "$STAGE/frontend/dist" -type f | wc -l) static files, $(du -sh "$STAG
 step "Checking the build for external references"
 # A grep over a glob that matches no file reports success. That would make
 # this step assert air-gappedness having read nothing, so count first.
-SCANNED="$(find "$STAGE/frontend/dist" \( -name '*.css' -o -name '*.html' \) | wc -l)"
-[[ "$SCANNED" -gt 0 ]] || die "no CSS or HTML in the build — this check would have passed without reading a byte"
+SCANNED="$(find "$STAGE/frontend/dist" -name '*.css' | wc -l)"
+[[ "$SCANNED" -gt 0 ]] || die "no CSS in the build — this check would have passed without reading a byte"
 
 EXTERNAL="$(grep -rhoE 'https?://[a-zA-Z0-9.-]+' "$STAGE/frontend/dist" \
-  --include='*.css' --include='*.html' 2>/dev/null \
+  --include='*.css' 2>/dev/null \
   | grep -vE '://(localhost|127\.0\.0\.1|www\.w3\.org)' | sort -u || true)"
 if [[ -n "$EXTERNAL" ]]; then
-  die "built stylesheets/HTML reference external hosts:
+  die "built stylesheets reference external hosts:
 $EXTERNAL"
 fi
 
@@ -147,16 +147,23 @@ fi
 # mui.com/production-error/...), which are never fetched and would fail every
 # build. So match only the forms that actually *load* something — a CSS url(),
 # a fetch, an importScripts, an src= or href= attribute — pointing off-box.
+#
+# HTML is held to the same rule. It used to be searched for any hostname, and
+# nfverify.html carries its script inline with source and licence URLs in the
+# comments, so from the day that page was added (2 Oct 2026) no bundle could be
+# built at all.
 JS_SCANNED="$(find "$STAGE/frontend/dist" -name '*.js' | wc -l)"
 [[ "$JS_SCANNED" -gt 0 ]] || die "no JS in the build — nothing to check"
-EXTERNAL_JS="$(grep -rhoE '(url\(|fetch\(|importScripts\(|src=|href=)["'"'"'\`]?https?://[a-zA-Z0-9.-]+' \
-  "$STAGE/frontend/dist" --include='*.js' 2>/dev/null \
+HTML_SCANNED="$(find "$STAGE/frontend/dist" -name '*.html' | wc -l)"
+[[ "$HTML_SCANNED" -gt 0 ]] || die "no HTML in the build — nothing to check"
+EXTERNAL_JS="$(grep -rhoE '(url\(|fetch\(|importScripts\(|src=|srcset=|href=)["'"'"'\`]?https?://[a-zA-Z0-9.-]+' \
+  "$STAGE/frontend/dist" --include='*.js' --include='*.html' 2>/dev/null \
   | grep -vE '://(localhost|127\.0\.0\.1|www\.w3\.org)' | sort -u || true)"
 if [[ -n "$EXTERNAL_JS" ]]; then
-  die "built JS loads resources from external hosts:
+  die "built JS or HTML loads resources from external hosts:
 $EXTERNAL_JS"
 fi
-ok "no external stylesheet, font, script or image host in $SCANNED CSS/HTML and $JS_SCANNED JS files"
+ok "no external stylesheet, font, script or image host in $SCANNED CSS, $HTML_SCANNED HTML and $JS_SCANNED JS files"
 
 # --- 3. Application source --------------------------------------------------
 step "Copying the application"
@@ -177,8 +184,14 @@ fi
 # accounts and their password hashes, the audit log, sealed evidence records
 # and live JWTs — was packed into every installer. -wal and -shm are the
 # journal sidecars and carry the same rows.
+#
+# The keys are the same mistake again, found 28 Dec 2026: .evidence.key opens
+# every sealed exhibit and .signing.key signs packages as this laboratory, and
+# both live in backend/ by default. updates/ holds the list of publishers this
+# laboratory chose to trust, and backups/ holds copies of the database.
 ( cd "$BACKEND" && tar -cf - \
-    --exclude='*.sqlite3' --exclude='*.sqlite3-wal' --exclude='*.sqlite3-shm' \
+    --exclude='*.sqlite3*' --exclude='*.key' \
+    --exclude='./updates' --exclude='./backups' --exclude='.pytest_cache' \
     --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' \
     --exclude='.cache' --exclude='evidence_store' \
     --exclude='.env' --exclude='staticfiles' \
@@ -195,17 +208,19 @@ ok "backend source, migrations and management commands"
 # already; a rename upstream must not be able to smuggle case data into an
 # installer again, silently, at 50 MB a time. '.env' as an exact name so the
 # .env.example template — which is meant to ship — still gets through.
-LEAKED="$(find "$STAGE" \( -name '*.sqlite3*' -o -name '.env' -o -name 'evidence_store' \) -print 2>/dev/null || true)"
+LEAKED="$(find "$STAGE" \( -name '*.sqlite3*' -o -name '.env' -o -name 'evidence_store' \
+  -o -name '*.key' -o -path "$STAGE/backend/updates" -o -path "$STAGE/backend/backups" \) \
+  -print 2>/dev/null || true)"
 if [[ -n "$LEAKED" ]]; then
-  die "case data leaked into the bundle — a bundle is software, not evidence:
+  die "case data or keys leaked into the bundle — a bundle is software, not evidence:
 $LEAKED"
 fi
-ok "no database, .env or evidence store in the staged tree"
+ok "no database, key, .env or evidence store in the staged tree"
 
 # The evidence store is deliberately NOT copied. A bundle is software, not a
 # case file, and shipping someone's sealed exhibits inside an installer is a
 # chain-of-custody problem dressed up as a convenience.
-echo "note: evidence_store/, *.sqlite3 and .env are excluded by design"
+echo "note: evidence_store/, *.sqlite3, *.key, updates/, backups/ and .env are excluded by design"
 if [[ "$WITH_CAPTURES" == 1 ]]; then
   echo "note: third-party reference captures ARE included — check redistribution"
   echo "      terms before handing this bundle to anyone outside your team."
