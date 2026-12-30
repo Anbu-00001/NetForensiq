@@ -12,6 +12,7 @@ import HowToRegOutlinedIcon from '@mui/icons-material/HowToRegOutlined';
 import ScienceOutlinedIcon from '@mui/icons-material/ScienceOutlined';
 import UploadFileOutlinedIcon from '@mui/icons-material/UploadFileOutlined';
 import FingerprintOutlinedIcon from '@mui/icons-material/FingerprintOutlined';
+import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 
 import EvidencePosture from './EvidencePosture';
@@ -19,6 +20,7 @@ import { DutyBoard, CaseDocket, CaptureHealth, IntelFeeds } from './SidebarPanel
 import { listSessions, unwrap } from '../../services/forensics';
 import { PANEL, RULE, RULE_STRONG, CYAN, INK, GREY, PAPER } from '../../theme/tokens';
 import { useCurrentUser } from '../../services/session';
+import { istParts } from '../../utils/time';
 
 // Only routes that exist. Navigation that leads nowhere reads as a mock-up,
 // which is exactly the impression a forensic tool cannot afford to give.
@@ -26,16 +28,11 @@ const navItems = [
   { label: 'Dashboard', icon: <InsightsOutlinedIcon />, path: '/dashboard' },
   { label: 'Findings', icon: <RuleFolderOutlinedIcon />, path: '/detections' },
   { label: 'Evidence', icon: <GavelOutlinedIcon />, path: '/evidence' },
+  { label: 'Cases', icon: <FolderOutlinedIcon />, path: '/cases' },
   { label: 'Import capture', icon: <UploadFileOutlinedIcon />, path: '/import' },
-  // Submitting a suspected malicious sample is a supervisory act, so the
-  // entry is shown to the roles that can actually start one. An investigator
-  // reads the completed examination from the case file instead.
-  {
-    label: 'Examine sample',
-    icon: <ScienceOutlinedIcon />,
-    path: '/samples',
-    roles: ['admin', 'expert'],
-  },
+  // Submitting a suspected malicious sample needs an examiner. Reading what one
+  // concluded does not, and that is on the same page.
+  { label: 'Samples', icon: <ScienceOutlinedIcon />, path: '/samples' },
   // The access log the sign-in page promises. Administrators only, because it
   // names officers and source addresses — and because it is the one view where
   // a viewer account could learn which usernames are real.
@@ -120,7 +117,7 @@ function CaptureWindow() {
     return `${s}s`;
   })();
 
-  const pad = (n) => String(n).padStart(2, '0');
+  const began = istParts(session.capture_start);
 
   return (
     <Box sx={{
@@ -135,12 +132,12 @@ function CaptureWindow() {
         <Typography sx={{
           fontSize: 11.5, fontFamily: "'JetBrains Mono', monospace", color: '#111315',
         }}>
-          {`${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}`}
+          {began?.date}
         </Typography>
         <Typography sx={{
           fontSize: 11.5, fontFamily: "'JetBrains Mono', monospace", color: '#111315', mb: 1,
         }}>
-          {`${pad(start.getHours())}:${pad(start.getMinutes())}:${pad(start.getSeconds())}`}
+          {began?.time} IST
         </Typography>
         <Typography sx={{ fontSize: 10.5, color: '#5A6068', letterSpacing: 0.8 }}>
           SPAN COVERED

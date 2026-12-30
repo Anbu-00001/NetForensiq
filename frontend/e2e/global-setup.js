@@ -11,6 +11,7 @@ const ACCOUNTS = {
   investigator: { username: 'investigator', password: PASSWORD },
   viewer: { username: 'viewer', password: PASSWORD },
   commander: { username: 'commander', password: PASSWORD },
+  expert: { username: 'expert', password: PASSWORD },
 };
 const STATE = path.join('e2e', '.auth', 'tokens.json');
 

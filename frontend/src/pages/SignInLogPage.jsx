@@ -13,6 +13,7 @@ import {
   INK, INK_SOFT, GREY, GREY_MUTED, RULE, PANEL, PANEL_ALT, PAPER,
   CRITICAL, MEDIUM, INTACT, CYAN, MONO,
 } from '../theme/tokens';
+import { ist } from '../utils/time';
 
 /**
  * Who tried to sign in, when, from where, and whether it worked.
@@ -62,14 +63,6 @@ function Stat({ label, value, tone }) {
       </Typography>
     </Box>
   );
-}
-
-function stamp(iso) {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
-       + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function SignInLogPage() {
@@ -208,7 +201,7 @@ function SignInLogPage() {
                             px: 1.4, py: 0.75, fontSize: 11.5, fontFamily: MONO,
                             color: INK, whiteSpace: 'nowrap',
                           }}>
-                            {stamp(row.timestamp)}
+                            {ist(row.timestamp)}
                           </Box>
                           <Box component="td" sx={{ px: 1.4, py: 0.75, whiteSpace: 'nowrap' }}>
                             <Box component="span" sx={{

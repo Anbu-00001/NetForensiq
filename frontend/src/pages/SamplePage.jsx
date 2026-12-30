@@ -8,15 +8,17 @@ import ScienceOutlinedIcon from '@mui/icons-material/ScienceOutlined';
 import Sidebar from '../components/layout/Sidebar';
 import TopBar from '../components/layout/TopBar';
 import ClassificationBanner, { BANNER_HEIGHT } from '../components/layout/ClassificationBanner';
-import { examineSample } from '../services/forensics';
+import { examineSample, getExamination, listExaminations } from '../services/forensics';
 import { getEngineLimits } from '../services/engine';
 import SecondOpinion from '../components/sample/SecondOpinion';
-import { useCurrentUser } from '../services/session';
-import { describeError } from '../services/api';
+import { useCurrentUser, isExaminer } from '../services/session';
+import { describeError, describeSealingError } from '../services/api';
 import {
   INK, INK_SOFT, GREY, GREY_MUTED, RULE, RULE_STRONG, PANEL, PANEL_ALT, PAPER,
   CYAN, CRITICAL, HIGH, MEDIUM, INTACT, MONO,
 } from '../theme/tokens';
+import { ist } from '../utils/time';
+import { visible } from '../utils/visible';
 
 /**
  * Examining a submitted Android package.
@@ -47,6 +49,12 @@ const ORIGINS = [
     label: 'Seized — recovered from a device or account under investigation',
     help: 'Evidence. This is a declaration you are making at intake and it is '
         + 'written into the chain of custody.',
+    tone: CRITICAL,
+  },
+  {
+    value: 'produced',
+    label: 'Produced — handed over by its holder, for example a complainant',
+    help: 'Evidence that was given, not seized. Name who gave it below.',
     tone: CRITICAL,
   },
   {
@@ -352,19 +360,94 @@ function Assessment({ report }) {
   );
 }
 
+/**
+ * Examinations already made, for every role that may read the exhibit.
+ *
+ * The page told an investigator they could read a completed examination, and
+ * nothing here or anywhere else let them.
+ */
+function PastExaminations({ onOpen, openId }) {
+  const [list, setList] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    listExaminations()
+      .then((data) => { if (live) setList(data); })
+      .catch((err) => { if (live) setError(describeError(err)); });
+    return () => { live = false; };
+  }, []);
+
+  const open = async (id) => {
+    setError('');
+    try {
+      const exam = await getExamination(id);
+      onOpen({ ...exam.report, examination_id: exam.id });
+    } catch (err) {
+      setError(describeError(err, 'The report could not be opened.'));
+    }
+  };
+
+  if (!list && !error) return null;
+  return (
+    <Panel
+      title="Examinations already made"
+      subtitle="Open one to read the whole report. Opening it is recorded."
+    >
+      {error && <Alert severity="error" sx={{ mb: 1, fontSize: 12 }}>{error}</Alert>}
+      {list?.results.length === 0 && (
+        <Typography sx={{ fontSize: 12, color: GREY }}>None yet.</Typography>
+      )}
+      {list?.results.map((e) => (
+        <Box key={e.id} sx={{
+          display: 'flex', gap: 1.5, py: 0.7, alignItems: 'baseline', flexWrap: 'wrap',
+          borderTop: `1px solid ${RULE}`,
+        }}>
+          <Typography sx={{ fontFamily: MONO, fontSize: 12, color: INK, minWidth: 130 }}>
+            {e.exhibit_number}
+          </Typography>
+          <Typography sx={{ fontSize: 12, color: INK_SOFT, flex: 1, minWidth: 200 }}>
+            {visible(e.package || e.original_filename)} · tier {e.tier}, {e.tier_label}
+          </Typography>
+          <Typography sx={{ fontSize: 11.5, color: GREY }}>
+            {ist(e.examined_at)}
+          </Typography>
+          {e.has_report ? (
+            <Button size="small" disabled={e.id === openId} onClick={() => open(e.id)}
+              sx={{ fontSize: 11.5, py: 0, color: CYAN }}>
+              {e.id === openId ? 'Shown below' : 'Open report'}
+            </Button>
+          ) : (
+            <Typography sx={{ fontSize: 11.5, color: GREY_MUTED }}>
+              only the conclusion was kept
+            </Typography>
+          )}
+        </Box>
+      ))}
+      {list && list.count > list.results.length && (
+        <Typography sx={{ fontSize: 11.5, color: GREY, mt: 0.8 }}>
+          The newest {list.results.length} of {list.count} are listed.
+        </Typography>
+      )}
+    </Panel>
+  );
+}
+
 export default function SamplePage() {
   const user = useCurrentUser();
-  const allowed = ['admin', 'expert'].includes(user?.role);
+  const allowed = isExaminer(user);
 
   const [file, setFile] = useState(null);
   const [origin, setOrigin] = useState('');
   const [meta, setMeta] = useState({
     case_reference: '', fir_number: '', police_station: '', seized_from: '',
-    acquisition_notes: '', archive_password: '',
+    acquisition_notes: '', archive_password: '', scene_digest: '',
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [report, setReport] = useState(null);
+  // Counts examinations made here, so the list below reads itself again.
+  const [made, setMade] = useState(0);
   const inputRef = useRef(null);
 
   const chosenOrigin = ORIGINS.find((o) => o.value === origin);
@@ -378,8 +461,9 @@ export default function SamplePage() {
       form.append('provenance', origin);
       Object.entries(meta).forEach(([k, v]) => v && form.append(k, v));
       setReport(await examineSample(form));
+      setMade((n) => n + 1);
     } catch (e) {
-      setError(describeError(e) ?? 'The examination failed before it completed.');
+      setError(describeSealingError(e, file.name));
     } finally {
       setBusy(false);
     }
@@ -403,7 +487,7 @@ export default function SamplePage() {
         <TopBar />
         <Box sx={{ p: 3, maxWidth: 1100 }}>
           <Typography sx={{ fontSize: 20, fontWeight: 700, color: INK }}>
-            Examine a submitted sample
+            Samples
           </Typography>
           <Typography sx={{ fontSize: 12.5, color: INK_SOFT, mt: 0.6, mb: 2.4, maxWidth: 820 }}>
             The package is sealed and hashed before anything opens it, and the examination runs
@@ -413,21 +497,22 @@ export default function SamplePage() {
           </Typography>
 
           {!allowed && (
-            <Alert severity="warning" sx={{ mb: 2 }}>
-              Submitting a sample requires Commander/Administrator or FSL Examiner
-              clearance. You can read a completed examination, but not start one.
-            </Alert>
+            <Typography sx={{ fontSize: 12.5, color: GREY, mb: 2 }}>
+              Submitting a sample requires Administrator or FSL Examiner clearance. You can
+              read the examinations already made.
+            </Typography>
           )}
 
+          {allowed && (
           <Panel
             title="Take the sample into evidence"
             subtitle="An .apk, or a .zip containing one — a single archive layer is opened for you, so no hostile file has to be extracted by hand."
           >
             <Box
-              onClick={() => allowed && inputRef.current?.click()}
+              onClick={() => inputRef.current?.click()}
               sx={{
                 border: `1px dashed ${RULE_STRONG}`, p: 3, textAlign: 'center',
-                cursor: allowed ? 'pointer' : 'not-allowed', bgcolor: PANEL_ALT, mb: 2,
+                cursor: 'pointer', bgcolor: PANEL_ALT, mb: 2,
               }}
             >
               <ScienceOutlinedIcon sx={{ color: GREY, fontSize: 26 }} />
@@ -447,7 +532,7 @@ export default function SamplePage() {
 
             <Label>Where this sample came from — required</Label>
             <TextField
-              select fullWidth size="small" value={origin} disabled={!allowed}
+              select fullWidth size="small" value={origin} disabled={busy}
               onChange={(e) => setOrigin(e.target.value)}
               sx={{ mb: 0.6, bgcolor: PAPER }}
             >
@@ -473,11 +558,12 @@ export default function SamplePage() {
                 ['fir_number', 'FIR number'],
                 ['police_station', 'Police station'],
                 ['seized_from', 'Recovered from'],
+                ['scene_digest', 'Hash noted when it was seized, if any'],
               ].map(([key, label]) => (
                 <Box key={key}>
                   <Label>{label}</Label>
                   <TextField
-                    fullWidth size="small" value={meta[key]} disabled={!allowed}
+                    fullWidth size="small" value={meta[key]} disabled={busy}
                     onChange={(e) => setMeta({ ...meta, [key]: e.target.value })}
                     sx={{ bgcolor: PAPER }}
                   />
@@ -487,7 +573,7 @@ export default function SamplePage() {
 
             <Label>Archive password — only if the .zip is encrypted</Label>
             <TextField
-              fullWidth size="small" value={meta.archive_password} disabled={!allowed}
+              fullWidth size="small" value={meta.archive_password} disabled={busy}
               onChange={(e) => setMeta({ ...meta, archive_password: e.target.value })}
               placeholder="Leave blank unless the archive asks for one"
               sx={{ bgcolor: PAPER, mb: 0.6 }}
@@ -502,7 +588,7 @@ export default function SamplePage() {
             <Label>Acquisition notes</Label>
             <TextField
               fullWidth size="small" multiline minRows={2} value={meta.acquisition_notes}
-              disabled={!allowed}
+              disabled={busy}
               onChange={(e) => setMeta({ ...meta, acquisition_notes: e.target.value })}
               sx={{ bgcolor: PAPER, mb: 0.6 }}
             />
@@ -516,7 +602,7 @@ export default function SamplePage() {
 
             <Button
               variant="contained" disableElevation onClick={submit}
-              disabled={!allowed || !file || !origin || busy}
+              disabled={!file || !origin || busy}
               sx={{
                 bgcolor: INK, color: PAPER, textTransform: 'none', fontWeight: 700,
                 px: 3, '&:hover': { bgcolor: INK_SOFT },
@@ -525,9 +611,17 @@ export default function SamplePage() {
               {busy ? 'Sealing and examining…' : 'Seal and examine'}
             </Button>
           </Panel>
+          )}
+
+          <PastExaminations key={made} onOpen={setReport} openId={report?.examination_id} />
 
           {report && (
             <>
+              {report.same_file_as?.length > 0 && (
+                <Alert severity="warning" sx={{ mb: 1.5, fontSize: 12.5 }}>
+                  This same file is already sealed as {report.same_file_as.join(', ')}.
+                </Alert>
+              )}
               <Assessment report={report} />
 
               {/* Beside the verdict, because it is read against it: another tool's
@@ -707,7 +801,18 @@ export default function SamplePage() {
                       </Box>
                       {report.identity.signing?.certificates?.map((c) => (
                         <Box key={c.sha256} sx={{ mb: 1 }}>
-                          <Typography sx={{ fontSize: 11.5, color: INK }}>{c.subject}</Typography>
+                          <Typography sx={{ fontSize: 11.5, color: INK }}>
+                            {c.subject}
+                            {c.schemes?.length > 0 && (
+                              <span style={{ color: GREY_MUTED }}> · {c.schemes.join(', ')}</span>
+                            )}
+                          </Typography>
+                          {c.signs_this_file === false && (
+                            <Typography sx={{ fontSize: 11, color: MEDIUM }}>
+                              Also in the file, in an older signature that current Android
+                              versions do not use.
+                            </Typography>
+                          )}
                           <Typography sx={{ fontFamily: MONO, fontSize: 10.5, color: GREY, wordBreak: 'break-all' }}>
                             SHA-256 {c.sha256}
                           </Typography>

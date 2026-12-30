@@ -14,7 +14,8 @@ import TopBar from '../components/layout/TopBar';
 import {
   listAllDetections, triageDetection, listThresholds, unwrap, SEVERITY_COLOR,
 } from '../services/forensics';
-import { useCurrentUser, canActOnEvidence } from '../services/session';
+import { useCurrentUser, canActOnEvidence, clearanceOf } from '../services/session';
+import { ist } from '../utils/time';
 
 // How many findings to put in the DOM at once. Not a limit on what is
 // loaded or counted — see the note where it is used.
@@ -99,17 +100,21 @@ function AttackMapping({ mapping }) {
   );
 }
 
-function DetectionCard({ detection, onTriaged, canTriage }) {
+function DetectionCard({ detection, onTriaged, canTriage, clearance }) {
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   const colour = SEVERITY_COLOR[detection.severity] ?? '#5F656D';
 
   const decide = async (statusKey) => {
     setBusy(true);
+    setError('');
     try {
       const updated = await triageDetection(detection.id, statusKey, note);
       onTriaged(updated);
+    } catch (err) {
+      setError(`The decision was not recorded. ${describeError(err)}`);
     } finally {
       setBusy(false);
     }
@@ -276,10 +281,11 @@ function DetectionCard({ detection, onTriaged, canTriage }) {
 
           <Box sx={{ height: 12 }} />
 
+          {error && <Alert severity="error" sx={{ mb: 1.2, fontSize: 12 }}>{error}</Alert>}
           {detection.triage_status === 'new' && !canTriage ? (
             <Typography sx={{ fontSize: 12, color: '#5A6068' }}>
               Awaiting review. Recording a decision requires Investigator
-              clearance; your account holds Viewer.
+              clearance{clearance ? `; your account holds ${clearance}` : ''}.
             </Typography>
           ) : detection.triage_status === 'new' ? (
             <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -308,7 +314,7 @@ function DetectionCard({ detection, onTriaged, canTriage }) {
           ) : (
             <Typography sx={{ fontSize: 12, color: '#5A6068' }}>
               Reviewed{detection.reviewed_at
-                ? ` at ${new Date(detection.reviewed_at).toLocaleString()}` : ''}
+                ? ` at ${ist(detection.reviewed_at)}` : ''}
               {detection.review_note ? ` — "${detection.review_note}"` : ''}
             </Typography>
           )}
@@ -323,10 +329,12 @@ function DetectionsPage() {
   const query = (searchParams.get('q') ?? '').trim().toLowerCase();
   const [detections, setDetections] = useState([]);
   const [thresholds, setThresholds] = useState([]);
+  const [thresholdsUnread, setThresholdsUnread] = useState(false);
   const [showThresholds, setShowThresholds] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const canTriage = canActOnEvidence(useCurrentUser());
+  const user = useCurrentUser();
+  const canTriage = canActOnEvidence(user);
   // Keyed by the query so a new search starts from the top of its own
   // result set. Deriving it beats syncing state to `query` in an effect,
   // which costs an extra render on every keystroke.
@@ -346,7 +354,7 @@ function DetectionsPage() {
 
     listThresholds()
       .then((t) => { if (live) setThresholds(t); })
-      .catch(() => {});
+      .catch(() => { if (live) setThresholdsUnread(true); });
 
     return () => { live = false; };
   }, []);
@@ -431,6 +439,11 @@ function DetectionsPage() {
               border: '1px solid #E2E5E9',
               backgroundColor: '#F4F5F7',
             }}>
+              {thresholdsUnread && (
+                <Typography sx={{ fontSize: 12, color: '#8A6100' }}>
+                  The thresholds could not be read from the server. Reload to try again.
+                </Typography>
+              )}
               {thresholds.map((t) => (
                 <Box key={t.key} sx={{ mb: 1.2 }}>
                   <Typography component="div"
@@ -465,7 +478,7 @@ function DetectionsPage() {
             <Box sx={{ display: 'flex', justifyContent: 'center', py: 8 }}>
               <CircularProgress sx={{ color: '#076E7C' }} />
             </Box>
-          ) : !visible.length ? (
+          ) : !visible.length && error ? null : !visible.length ? (
             <Alert severity="info">
               {query
                 ? `No findings match "${query}".`
@@ -476,7 +489,7 @@ function DetectionsPage() {
               {shown.map((d) => (
                 <DetectionCard
                   key={d.id} detection={d} onTriaged={replace}
-                  canTriage={canTriage}
+                  canTriage={canTriage} clearance={clearanceOf(user)}
                 />
               ))}
               {remaining > 0 && (

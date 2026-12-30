@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Box, Typography, Button, MenuItem, TextField, Slider, Alert, Tooltip,
+  Box, Typography, Button, MenuItem, TextField, Slider, Alert, Tooltip, Checkbox,
+  FormControlLabel,
 } from '@mui/material';
 import {
   INK, INK_SOFT, GREY, GREY_MUTED, RULE, RULE_STRONG, PANEL, PANEL_ALT, PAPER,
@@ -11,6 +12,8 @@ import {
 import {
   getMonitorStatus, listInterfaces, startMonitor, stopMonitor,
 } from '../../services/forensics';
+import { describeError } from '../../services/api';
+import { useCurrentUser, canActOnEvidence, clearanceOf } from '../../services/session';
 
 /**
  * Watching an interface, drawn rather than tabulated.
@@ -40,6 +43,17 @@ import {
  */
 
 const POLL_MS = 4000;
+
+// Two missed polls. After that the figures are the last ones received and the
+// panel says so: it used to go on saying "in promiscuous mode" and "counts last
+// confirmed 4s ago" with nothing answering (audit of 28 Dec 2026, bug 64).
+const SILENT_AFTER_MS = 10_000;
+
+const ORIGINS = [
+  ['seized', 'Seized: from a network under investigation'],
+  ['reference', 'Reference: real traffic, not evidence in any case'],
+  ['synthetic', 'Synthetic: generated for a demonstration or a test'],
+];
 
 function Stage({ label, value, hint, tone = INK, lit, wide }) {
   return (
@@ -196,6 +210,13 @@ function LiveWatch() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const timer = useRef(null);
+  const user = useCurrentUser();
+  const mayWatch = canActOnEvidence(user);
+  // Seconds since the server last answered, once that is too long; else null.
+  const [silentFor, setSilentFor] = useState(null);
+  const [keep, setKeep] = useState(false);
+  const [origin, setOrigin] = useState('');
+  const [filed, setFiled] = useState({ case_reference: '', fir_number: '', police_station: '', seized_from: '' });
 
   useEffect(() => {
     let live = true;
@@ -209,22 +230,37 @@ function LiveWatch() {
           setChosen(real ?? data.interfaces[0]);
         }
       })
-      .catch(() => { if (live) setIfaces({ interfaces: [], can_capture: false }); });
+      .catch((err) => {
+        if (live) setError(`The network interfaces could not be listed. ${describeError(err)}`);
+      });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     let live = true;
+    let answered = Date.now();
     const poll = () => getMonitorStatus()
-      .then((data) => { if (live) setState(data); })
+      .then((data) => {
+        if (!live) return;
+        answered = Date.now();
+        setSilentFor(null);
+        setState(data);
+      })
       .catch(() => {});
     poll();
-    timer.current = setInterval(poll, POLL_MS);
+    timer.current = setInterval(() => {
+      const quiet = Date.now() - answered;
+      if (quiet > SILENT_AFTER_MS) setSilentFor(Math.round(quiet / 1000));
+      poll();
+    }, POLL_MS);
     return () => { live = false; clearInterval(timer.current); };
   }, []);
 
   const running = !!state?.running;
+  const silent = silentFor !== null;
+  // Lit means "happening now", which nobody can say while nothing answers.
+  const lit = running && !silent;
   const windows = useMemo(() => state?.recent ?? [], [state]);
 
   const act = async (fn) => {
@@ -233,7 +269,7 @@ function LiveWatch() {
     try {
       setState(await fn());
     } catch (err) {
-      setError(err?.response?.data?.detail ?? 'The monitor did not respond.');
+      setError(describeError(err, 'The monitor did not respond.'));
     } finally {
       setBusy(false);
     }
@@ -254,31 +290,32 @@ function LiveWatch() {
       {/* The pipeline. */}
       <Box sx={{ display: 'flex', alignItems: 'stretch', flexWrap: 'wrap', gap: 0.3, mb: 1.5 }}>
         <Stage
-          label="Interface" lit={running} tone={INTACT} wide
+          label="Interface" lit={lit} tone={INTACT} wide
           value={running ? state.interface : (chosen || '—')}
-          hint={running ? 'in promiscuous mode' : 'not watching'}
+          hint={silent ? 'no answer from the server'
+            : running ? 'in promiscuous mode' : 'not watching'}
         />
-        <Arrow lit={running} />
+        <Arrow lit={lit} />
         <Stage
-          label="Packets seen" lit={running} tone={CYAN}
+          label="Packets seen" lit={lit} tone={CYAN}
           value={(state?.packets ?? 0).toLocaleString()}
           hint={`${(state?.flows ?? 0).toLocaleString()} conversations`}
         />
-        <Arrow lit={running} />
+        <Arrow lit={lit} />
         <Stage
-          label="Windows closed" lit={running} tone={CYAN}
+          label="Windows closed" lit={lit} tone={CYAN}
           value={state?.windows ?? 0}
           hint={`every ${state?.window_seconds ?? window_}s, whole session re-run`}
         />
-        <Arrow lit={running} />
+        <Arrow lit={lit} />
         <Stage
-          label="Findings raised" lit={running} tone={CRITICAL}
+          label="Findings raised" lit={lit} tone={CRITICAL}
           value={state?.findings_new_total ?? 0}
           hint={`${state?.findings_total ?? 0} standing in this session`}
         />
-        <Arrow lit={running} />
+        <Arrow lit={lit} />
         <Stage
-          label="Alerts out" lit={running} wide
+          label="Alerts out" lit={lit} wide
           tone={undelivered > 0 ? CRITICAL : INTACT}
           value={`${state?.alerts_delivered ?? 0}/${state?.alerts_attempted ?? 0}`}
           hint={undelivered > 0
@@ -288,7 +325,7 @@ function LiveWatch() {
       </Box>
 
       {/* The one animation, and it carries a fact: it stops when capture does. */}
-      {running && (
+      {lit && (
         <Box sx={{
           height: 2, borderRadius: 2, mb: 1.5, overflow: 'hidden',
           backgroundColor: PANEL_ALT, position: 'relative',
@@ -307,6 +344,14 @@ function LiveWatch() {
       )}
 
       {error && <Alert severity="error" sx={{ mb: 1.5, fontSize: 12.5 }}>{error}</Alert>}
+
+      {silent && (
+        <Alert severity="warning" sx={{ mb: 1.5, fontSize: 12.5 }}>
+          The server has not answered for {silentFor} seconds. {state
+            ? 'The figures are the last ones received, and whether the watch is still running is not known.'
+            : 'Whether anything is being watched is not known.'}
+        </Alert>
+      )}
 
       {state?.error && (
         <Alert severity="error" sx={{ mb: 1.5, fontSize: 12.5 }}>
@@ -337,7 +382,7 @@ function LiveWatch() {
             ACTIVITY
           </Typography>
           <ActivityStrip windows={windows} windowSeconds={state?.window_seconds ?? window_} />
-          {state?.seconds_since_window != null && running && (
+          {state?.seconds_since_window != null && lit && (
             <Typography sx={{
               fontSize: 10, mt: 0.5, lineHeight: 1.4,
               color: state.seconds_since_window > (state.window_seconds * 2.5)
@@ -408,7 +453,20 @@ function LiveWatch() {
         </Box>
       )}
 
-      {/* Controls. */}
+      {state?.exhibit_number && (
+        <Alert severity="success" sx={{ mb: 1.5, fontSize: 12.5 }}>
+          The packets of this watch were sealed as exhibit {state.exhibit_number}.
+        </Alert>
+      )}
+
+      {/* Controls, for the clearances that may use them. */}
+      {user && !mayWatch && (
+        <Typography sx={{ fontSize: 12, color: GREY }}>
+          Starting or stopping a watch requires Investigator clearance; your account
+          holds {clearanceOf(user)}.
+        </Typography>
+      )}
+      {mayWatch && (
       <Box sx={{
         p: 1.6, borderRadius: 1, backgroundColor: PANEL,
         border: `1px solid ${RULE}`,
@@ -460,11 +518,12 @@ function LiveWatch() {
           </Box>
 
           <Button
-            variant="contained" disabled={busy || (!running && !chosen)}
+            variant="contained" disabled={busy || (!running && (!chosen || (keep && !origin)))}
             onClick={() => act(running
               ? stopMonitor
               : () => startMonitor({
                 interface: chosen, window_seconds: window_, home_net: homeNet,
+                ...(keep ? { seal: true, provenance: origin, ...filed } : {}),
               }))}
             sx={{
               textTransform: 'none', fontWeight: 600, fontSize: 13, px: 2.5,
@@ -476,6 +535,49 @@ function LiveWatch() {
           </Button>
         </Box>
 
+        {!running && (
+          <Box sx={{ mt: 1.2 }}>
+            <FormControlLabel
+              control={(
+                <Checkbox size="small" checked={keep} onChange={(e) => setKeep(e.target.checked)}
+                  sx={{ color: GREY, '&.Mui-checked': { color: CYAN } }} />
+              )}
+              label="Keep the packets and seal them as an exhibit when the watch stops"
+              slotProps={{ typography: { sx: { fontSize: 12, color: INK_SOFT } } }}
+            />
+            {!keep && (
+              <Typography sx={{ fontSize: 10.5, color: GREY }}>
+                Without this the findings are kept and the packets they came from are not,
+                so nobody can check them against the traffic afterwards.
+              </Typography>
+            )}
+            {keep && (
+              <Box sx={{
+                display: 'grid', gap: 1.2, mt: 0.6,
+                gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' },
+              }}>
+                <TextField
+                  select size="small" label="Where this traffic comes from (required)"
+                  value={origin} onChange={(e) => setOrigin(e.target.value)}
+                  sx={{ gridColumn: '1 / -1', '& .MuiInputBase-root': { fontSize: 12.5, backgroundColor: PAPER } }}
+                >
+                  {ORIGINS.map(([value, label]) => (
+                    <MenuItem key={value} value={value} sx={{ fontSize: 12.5 }}>{label}</MenuItem>
+                  ))}
+                </TextField>
+                {[['case_reference', 'Case reference'], ['fir_number', 'FIR number'],
+                  ['police_station', 'Police station'], ['seized_from', 'Where it is captured']].map(([key, label]) => (
+                    <TextField
+                      key={key} size="small" label={label} value={filed[key]}
+                      onChange={(e) => setFiled({ ...filed, [key]: e.target.value })}
+                      sx={{ '& .MuiInputBase-root': { fontSize: 12.5, backgroundColor: PAPER } }}
+                    />
+                ))}
+              </Box>
+            )}
+          </Box>
+        )}
+
         <Typography sx={{ fontSize: 10.5, color: GREY, mt: 1.2, lineHeight: 1.5 }}>
           Every rule runs over the <em>whole</em> session each pass, not over the
           window. A beacon calling home every 45 seconds is a claim about a time
@@ -485,6 +587,7 @@ function LiveWatch() {
           window is left half-analysed.
         </Typography>
       </Box>
+      )}
     </Box>
   );
 }

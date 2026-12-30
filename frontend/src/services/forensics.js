@@ -26,8 +26,8 @@ export const uploadCapture = (formData) =>
 export const captureProgress = (id) =>
   api.get(`/sessions/${id}/progress/`).then((r) => r.data);
 
-export const listSessions = () =>
-  api.get('/sessions/').then((r) => r.data);
+export const listSessions = (params = {}) =>
+  api.get('/sessions/', { params }).then((r) => r.data);
 
 export const getSession = (id) =>
   api.get(`/sessions/${id}/`).then((r) => r.data);
@@ -69,7 +69,7 @@ export const getSessionScenario = (id, { minFindings } = {}) =>
  * browser, not a shell on the forensic workstation.
  */
 export const getMonitorStatus = () =>
-  api.get('/sessions/monitor/').then((r) => r.data);
+  api.get('/sessions/monitor/', { timeout: 8000 }).then((r) => r.data);
 
 export const startMonitor = (payload) =>
   api.post('/sessions/monitor/', { action: 'start', ...payload })
@@ -136,11 +136,23 @@ export const triageDetection = (id, status, note = '') =>
 export const listThresholds = () =>
   api.get('/detections/thresholds/').then((r) => r.data);
 
-export const listEvidence = () =>
-  api.get('/evidence/').then((r) => r.data);
+/** One page of the register: { page, page_size, search, case }. */
+export const listEvidence = (params = {}) =>
+  api.get('/evidence/', { params }).then((r) => r.data);
 
 export const getCustodyChain = (id) =>
   api.get(`/evidence/${id}/custody/`).then((r) => r.data);
+
+/** Record that the exhibit was handed to someone: { to, reason, reference }. */
+export const recordHandover = (id, payload) =>
+  api.post(`/evidence/${id}/transfer/`, payload).then((r) => r.data);
+
+/** Tie the exhibit to the log it had at the laboratory that sent it. */
+export const recordReceipt = (id, file) => {
+  const form = new FormData();
+  form.append('package', file);
+  return api.post(`/evidence/${id}/receipt/`, form).then((r) => r.data);
+};
 
 export const getEvidence = (id) => api.get(`/evidence/${id}/`).then((r) => r.data);
 
@@ -150,8 +162,37 @@ export const verifyEvidence = (id) =>
 export const issueCertificate = (id, payload) =>
   api.post(`/evidence/${id}/certificate/`, payload).then((r) => r.data);
 
-export const listCertificates = () =>
-  api.get('/certificates/').then((r) => r.data);
+/** Every certificate of the exhibits named, however old. */
+export const listCertificatesFor = async (exhibitIds) => {
+  if (!exhibitIds.length) return [];
+  const params = { evidence: exhibitIds.join(','), page_size: 500 };
+  const found = [];
+  for (let page = 1; ; page += 1) {
+    const data = await api.get('/certificates/', { params: { ...params, page } }).then((r) => r.data);
+    found.push(...(data.results ?? []));
+    if (!data.next) return found;
+  }
+};
+
+/** Cases, and which exhibits are filed under each. */
+export const listCases = (params = {}) =>
+  api.get('/cases/', { params }).then((r) => r.data);
+
+export const createCase = (payload) =>
+  api.post('/cases/', payload).then((r) => r.data);
+
+export const linkExhibit = (caseId, evidence) =>
+  api.post(`/cases/${caseId}/link-exhibit/`, { evidence }).then((r) => r.data);
+
+/** Put an approved officer on a case, by username. */
+export const assignOfficer = (caseId, username, role) =>
+  api.post(`/cases/${caseId}/assign/`, { username, role }).then((r) => r.data);
+
+export const unassignOfficer = (caseId, assignment) =>
+  api.post(`/cases/${caseId}/unassign/`, { assignment }).then((r) => r.data);
+
+export const unlinkExhibit = (caseId, evidence, reason) =>
+  api.post(`/cases/${caseId}/unlink-exhibit/`, { evidence, reason }).then((r) => r.data);
 
 export const signCertificatePartB = (id, payload) =>
   api.post(`/certificates/${id}/sign/`, payload).then((r) => r.data);
@@ -288,3 +329,10 @@ export const getEvidencePosture = () =>
 
 export const examineSample = (formData) =>
   api.post('/samples/examine/', formData, { timeout: 0 }).then((r) => r.data);
+
+/** Examinations already made, and one of them in full. Any signed-in officer. */
+export const listExaminations = (params = {}) =>
+  api.get('/samples/examinations/', { params }).then((r) => r.data);
+
+export const getExamination = (id) =>
+  api.get(`/samples/examinations/${id}/`).then((r) => r.data);

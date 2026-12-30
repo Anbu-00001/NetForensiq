@@ -239,6 +239,12 @@ function EvidencePosture({ compact = false }) {
           number that differs from the one they were sealed with
         </Typography>
       )}
+      {posture.custody?.log_guard === false && (
+        <Typography sx={{ fontSize: 10, color: MEDIUM, fontWeight: 700, lineHeight: 1.35 }}>
+          The database does not refuse changes to custody entries: the guard is
+          missing. Run manage.py migrate, and ask who removed it.
+        </Typography>
+      )}
     </Box>
   );
 }

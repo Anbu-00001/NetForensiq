@@ -34,7 +34,8 @@ function ApprovalsPage() {
     listPendingAccounts()
       .then((data) => { setQueue(data); setError(''); })
       .catch((err) => {
-        setQueue({ pending: [], approved_count: null });
+        // Not an empty queue: "No applications waiting" stood beside the error.
+        setQueue('unread');
         setError(describeError(err, 'Could not load the approval queue.'));
       });
 
@@ -81,6 +82,11 @@ function ApprovalsPage() {
                 <Box sx={{ display: 'flex', justifyContent: 'center', py: 8 }}>
                   <CircularProgress sx={{ color: '#076E7C' }} />
                 </Box>
+              ) : queue === 'unread' ? (
+                <Button size="small" variant="outlined" onClick={load}
+                  sx={{ fontSize: 11.5, borderColor: 'rgba(7,110,124,0.45)', color: '#076E7C' }}>
+                  Try again
+                </Button>
               ) : queue.pending.length === 0 ? (
                 <Alert severity="success">
                   No applications waiting.

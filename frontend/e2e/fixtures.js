@@ -73,6 +73,15 @@ export const test = base.extend({
     await context.close();
   },
 
+  /** A signed-in FSL examiner: the one role that countersigns Part B. */
+  examinerPage: async ({ browser, baseURL }, use) => {
+    const context = await browser.newContext({ baseURL });
+    const page = await context.newPage();
+    await signedIn(page, 'expert');
+    await use(page);
+    await context.close();
+  },
+
   // baseURL is threaded through so specs can use relative paths here too.
   // Without it every anonymous navigation needed an absolute URL, which is
   // how three assertions ended up pinned to a port the config also defines.

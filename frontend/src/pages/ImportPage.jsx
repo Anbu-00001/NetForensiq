@@ -11,6 +11,7 @@ import Sidebar from '../components/layout/Sidebar';
 import TopBar from '../components/layout/TopBar';
 import ClassificationBanner, { BANNER_HEIGHT } from '../components/layout/ClassificationBanner';
 import { captureProgress, uploadCapture } from '../services/forensics';
+import { describeSealingError } from '../services/api';
 import { refreshPosture } from '../services/posture';
 import { useCurrentUser, canActOnEvidence } from '../services/session';
 import {
@@ -63,6 +64,14 @@ const ORIGINS = [
     tone: CRITICAL,
   },
   {
+    value: 'produced',
+    label: 'Produced — handed over by its holder, for example on a notice',
+    help: 'Evidence from an internet provider, a bank or an office that was '
+        + 'asked for it. Name the holder below and give the notice in the notes. '
+        + 'It will be printed on the s.63 certificate.',
+    tone: CRITICAL,
+  },
+  {
     value: 'reference',
     label: 'Reference — real traffic from a published corpus',
     help: 'Real traffic, but not evidence in any case. Used to test detection '
@@ -76,6 +85,13 @@ const ORIGINS = [
         + 'from it is marked as demonstration material throughout.',
     tone: GREY_MUTED,
   },
+];
+
+// The Schedule's own list, in its order.
+const DEVICE_TYPES = [
+  ['computer', 'Computer/Storage Media'], ['dvr', 'DVR'], ['mobile', 'Mobile'],
+  ['flash', 'Flash Drive'], ['cd_dvd', 'CD/DVD'], ['server', 'Server'],
+  ['cloud', 'Cloud'], ['other', 'Other'],
 ];
 
 function Field({ label, hint, ...rest }) {
@@ -209,7 +225,8 @@ function ImportPage() {
   const [origin, setOrigin] = useState('');
   const [meta, setMeta] = useState({
     name: '', home_net: '', case_reference: '', fir_number: '',
-    police_station: '', seized_from: '', acquisition_notes: '',
+    police_station: '', seized_from: '', acquisition_notes: '', scene_digest: '',
+    device_type: '', device_make_model: '', device_serial: '', device_identifier: '',
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -286,8 +303,7 @@ function ImportPage() {
       refreshPosture();
     } catch (err) {
       setError(
-        err?.response?.data?.detail
-        ?? 'The upload failed before the file was taken into evidence.',
+        describeSealingError(err, file.name),
       );
     } finally {
       setBusy(false);
@@ -351,6 +367,16 @@ function ImportPage() {
                     </Typography>
                   </Box>
                 ))}
+                {result.scene_digest_matched && (
+                  <Typography sx={{ fontSize: 11.5, color: INTACT, mt: 0.6 }}>
+                    It matches the hash noted when it was seized.
+                  </Typography>
+                )}
+                {result.same_file_as?.length > 0 && (
+                  <Alert severity="warning" sx={{ mt: 1, fontSize: 12 }}>
+                    This same file is already sealed as {result.same_file_as.join(', ')}.
+                  </Alert>
+                )}
                 <Typography sx={{ fontSize: 11, color: GREY, mt: 1, lineHeight: 1.5 }}>
                   Write the exhibit number and the SHA-256 in the register. The
                   digest is of the file as it arrived, so anyone handed the same
@@ -489,7 +515,36 @@ function ImportPage() {
                   onChange={set('seized_from')} disabled={!mayImport}
                   placeholder="Where the capture was taken"
                 />
+                <Field
+                  select label="KIND OF DEVICE" value={meta.device_type}
+                  onChange={set('device_type')} disabled={!mayImport}
+                  hint="Ticked on the Section 63 form. Left blank, it is not ticked."
+                >
+                  <MenuItem value="" sx={{ fontSize: 13 }}>Not stated</MenuItem>
+                  {DEVICE_TYPES.map(([value, label]) => (
+                    <MenuItem key={value} value={value} sx={{ fontSize: 13 }}>{label}</MenuItem>
+                  ))}
+                </Field>
+                <Field
+                  label="MAKE AND MODEL" value={meta.device_make_model}
+                  onChange={set('device_make_model')} disabled={!mayImport}
+                />
+                <Field
+                  label="SERIAL NUMBER" value={meta.device_serial}
+                  onChange={set('device_serial')} disabled={!mayImport}
+                />
+                <Field
+                  label="IMEI, MAC OR OTHER IDENTIFIER" value={meta.device_identifier}
+                  onChange={set('device_identifier')} disabled={!mayImport}
+                />
               </Box>
+
+              <Field
+                label="HASH NOTED WHEN IT WAS SEIZED" value={meta.scene_digest}
+                onChange={set('scene_digest')} disabled={!mayImport}
+                placeholder="SHA-256, SHA-1 or MD5, if one was written down"
+                hint="The file is refused if it does not match, before it is sealed."
+              />
 
               <Field
                 label="ACQUISITION NOTES" value={meta.acquisition_notes}
@@ -506,9 +561,9 @@ function ImportPage() {
                     '& .MuiLinearProgress-bar': { backgroundColor: CYAN },
                   }} />
                   <Typography sx={{ fontSize: 11.5, color: GREY, mt: 0.6 }}>
-                    Sealing, then reading every packet. A large capture takes a
-                    while — this does not run in the background, because a
-                    half-imported exhibit is worse than a slow one.
+                    Sending the file, then hashing and sealing it. Keep this page open
+                    until the exhibit number appears; reading the packets then goes on
+                    without it.
                   </Typography>
                 </Box>
               )}
@@ -525,7 +580,7 @@ function ImportPage() {
                   '&:hover': { backgroundColor: INK_SOFT },
                 }}
               >
-                {busy ? 'Sealing and analysing…' : 'Seal and analyse'}
+                {busy ? 'Sealing…' : 'Seal and analyse'}
               </Button>
             </form>
           </Box>

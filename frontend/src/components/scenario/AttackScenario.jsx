@@ -7,6 +7,7 @@ import {
   INK, INK_SOFT, GREY, GREY_MUTED, RULE, RULE_STRONG, PANEL, PANEL_ALT, PAPER,
   CRITICAL, HIGH, MEDIUM, LOW, CYAN, CYAN_WASH, MONO,
 } from '../../theme/tokens';
+import { istParts } from '../../utils/time';
 
 /**
  * What was observed against one machine, in kill-chain order.
@@ -62,12 +63,8 @@ function CappedRows({ rows }) {
 }
 
 function clock(iso) {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  const pad = (n) => String(n).padStart(2, '0');
-  const month = d.toLocaleString('en-GB', { month: 'short' });
-  return `${pad(d.getDate())} ${month} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const p = istParts(iso);
+  return p && `${p.short} ${p.time} IST`;
 }
 
 /**
@@ -244,9 +241,13 @@ function AttackScenario({ data }) {
   if (!hosts.length) {
     return (
       <Typography sx={{ fontSize: 12.5, color: GREY, py: 1.5 }}>
-        No host in this capture carries a finding, so there is no sequence to
-        assemble. That is not a clean bill of health — it means nothing crossed
-        a threshold.
+        {data.hosts_below_minimum
+          ? `No host carries two or more findings, so there is no sequence to assemble. ${
+            data.hosts_below_minimum === 1 ? 'One host carries' : `${data.hosts_below_minimum} hosts carry`
+          } a single finding: see the Findings page.`
+          : 'No host in this capture carries a finding, so there is no sequence to '
+            + 'assemble. That is not a clean bill of health — it means nothing crossed '
+            + 'a threshold.'}
       </Typography>
     );
   }

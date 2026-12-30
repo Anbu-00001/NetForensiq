@@ -64,3 +64,17 @@ export function canActOnEvidence(user) {
   if (!user.is_approved) return false;
   return user.role === 'investigator' || user.role === 'admin';
 }
+
+/** The FSL examiner or an administrator: who may sign Part B and submit samples. */
+export function isExaminer(user) {
+  if (!user) return false;
+  if (user.is_superuser) return true;
+  return Boolean(user.is_approved) && (user.role === 'expert' || user.role === 'admin');
+}
+
+const CLEARANCE = {
+  admin: 'Administrator', investigator: 'Investigator', expert: 'FSL / Examiner', viewer: 'Viewer',
+};
+
+/** The signed-in account's clearance in words, or '' while it is not known. */
+export const clearanceOf = (user) => CLEARANCE[user?.role] ?? user?.role ?? '';

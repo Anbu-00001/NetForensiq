@@ -323,16 +323,20 @@ test.describe('the interface claims nothing it cannot do', () => {
   });
 
   test('the sidebar capture window reflects the real session', async ({ page }) => {
-    const session = rows(await apiGet(page, 'sessions/'))[0] ?? null;
-
-    test.skip(!session?.capture_start, 'no capture session seeded');
+    // The newest session may hold no packets, so the list is cut to one that does.
+    const session = rows(await apiGet(page, 'sessions/')).find((s) => s.capture_start);
+    test.skip(!session, 'no capture session seeded');
+    await page.route(/\/api\/sessions\/(\?.*)?$/, (route) => route.fulfill({
+      json: { count: 1, next: null, previous: null, results: [session] },
+    }));
+    await page.goto('/evidence');
 
     // The old build showed a hardcoded 2026-08-02 09:14:07 and "2d 04h 11m"
-    const body = await page.locator('body').innerText();
-    expect(body).not.toContain('2d 04h 11m');
-
-    const year = new Date(session.capture_start).getFullYear();
-    expect(body).toContain(String(year));
+    // India is 5 h 30 min ahead of UTC all year.
+    const india = new Date(new Date(session.capture_start).getTime() + 330 * 60_000).toISOString();
+    await expect(page.getByText(india.slice(0, 10), { exact: true })).toBeVisible();
+    await expect(page.getByText(`${india.slice(11, 19)} IST`, { exact: true })).toBeVisible();
+    expect(await page.locator('body').innerText()).not.toContain('2d 04h 11m');
   });
 
   test('search filters findings instead of doing nothing', async ({ page }) => {

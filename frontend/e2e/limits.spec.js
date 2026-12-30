@@ -24,7 +24,7 @@ test.describe('limits of this tool', () => {
     await expect(anonymousPage.getByText(`reached none on ${u.missed}`)).toBeVisible();
     await expect(anonymousPage.getByText(`On ${u.n} malware samples`).first()).toBeVisible();
     // No navigation shell for someone who is not signed in.
-    await expect(anonymousPage.getByText('Examine sample')).toHaveCount(0);
+    await expect(anonymousPage.getByText('Evidence', { exact: true })).toHaveCount(0);
   });
 
   test('says where a standard was read and where only a summary was', async ({ anonymousPage }) => {

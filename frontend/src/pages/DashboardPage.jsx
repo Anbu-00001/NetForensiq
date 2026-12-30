@@ -20,10 +20,11 @@ import ProtocolRanking from '../components/dashboard/ProtocolRanking';
 import SeverityBreakdown from '../components/dashboard/SeverityBreakdown';
 import {
   listSessions, getSessionSummary, getSessionTimeline, getSessionGraph,
-  getSessionScenario,
+  getSessionScenario, getSession,
   analyseSession,
   unwrap, formatBytes, formatCount,
 } from '../services/forensics';
+import { ist } from '../utils/time';
 
 // Worst first, so a truncated list keeps what matters.
 const SEVERITY_ORDER = ['low', 'medium', 'high', 'critical'];
@@ -41,6 +42,14 @@ const PANEL = {
   border: '1px solid #E2E5E9',
 };
 
+const SESSIONS_PER_PAGE = 100;
+
+// What a panel shows when its own request failed: the reason, kept apart from
+// the rest of the page, which did arrive.
+const orFailure = (promise) => promise
+  .then((data) => ({ data, failure: '' }))
+  .catch((err) => ({ data: null, failure: describeError(err) }));
+
 function DashboardPage() {
   // Which capture the page is about, and where that answer comes from.
   //
@@ -53,6 +62,9 @@ function DashboardPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedSession = searchParams.get('session');
   const [sessions, setSessions] = useState([]);
+  // How many captures there are, and how many pages of them are in the picker.
+  const [sessionCount, setSessionCount] = useState(0);
+  const [sessionPages, setSessionPages] = useState(1);
   const [sessionId, setSessionId] = useState('');
 
   const selectSession = (value) => {
@@ -70,6 +82,10 @@ function DashboardPage() {
   // re-fetch is a normal data load and not a component reaching for the API.
   const [graphFocus, setGraphFocus] = useState('flagged');
   const [scenario, setScenario] = useState(null);
+  // A request that failed is not an empty answer: null data beside one of these
+  // is drawn as the failure it was.
+  const [graphError, setGraphError] = useState('');
+  const [scenarioError, setScenarioError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
 
   // A capture that is still being taken. The dashboard refreshes itself while
@@ -95,18 +111,47 @@ function DashboardPage() {
   const switching = Boolean(sessionId) && loadedFor !== sessionId;
   const [analysing, setAnalysing] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const showOlder = async () => {
+    try {
+      const data = await listSessions({
+        page_size: SESSIONS_PER_PAGE, page: sessionPages + 1,
+      });
+      setSessions((prev) => {
+        const known = new Set(prev.map((s) => s.id));
+        return [...prev, ...unwrap(data).filter((s) => !known.has(s.id))]
+          .sort((a, b) => new Date(b.started_at) - new Date(a.started_at));
+      });
+      setSessionPages((n) => n + 1);
+    } catch (err) {
+      setNotice(`The older captures could not be listed. ${describeError(err)}`);
+    }
+  };
 
   useEffect(() => {
-    listSessions()
-      .then((data) => {
-        const list = unwrap(data);
-        setSessions(list);
-        if (list.length) {
-          // Honour ?session= when it names a capture that exists; otherwise
-          // the most recent one, which is what the API now returns first.
-          const asked = list.find((s) => String(s.id) === String(requestedSession));
-          setSessionId(asked ? asked.id : list[0].id);
+    listSessions({ page_size: SESSIONS_PER_PAGE })
+      .then(async (data) => {
+        let list = unwrap(data);
+        // Honour ?session= when it names a capture that exists; otherwise the
+        // most recent one, which is what the API returns first. A capture too
+        // old for this page of the list is asked for by its number: the link
+        // used to open the newest capture instead, without a word (bug 32).
+        let asked = list.find((s) => String(s.id) === String(requestedSession));
+        if (!asked && requestedSession) {
+          try {
+            asked = await getSession(requestedSession);
+            list = [...list, asked];
+          } catch (err) {
+            setNotice(err?.response?.status === 404
+              ? `There is no capture #${requestedSession}. The newest one is shown.`
+              : `Capture #${requestedSession} could not be opened. ${describeError(err)} `
+                + 'The newest one is shown.');
+          }
         }
+        setSessions(list);
+        setSessionCount(data.count ?? list.length);
+        if (list.length) setSessionId(asked ? asked.id : list[0].id);
         else setLoading(false);
       })
       // describeError distinguishes "the backend is down" from "you are being
@@ -135,19 +180,21 @@ function DashboardPage() {
       getSessionTimeline(sessionId),
       // The diagram is fetched alongside rather than after, so the page does
       // not render its most useful panel last.
-      getSessionGraph(sessionId, { focus: graphFocus }).catch(() => null),
+      orFailure(getSessionGraph(sessionId, { focus: graphFocus })),
       // Two findings, not one. A single finding against a machine is a
       // finding; it is not a sequence, and listing it as one would inflate
       // the panel with hosts that have no story to tell.
-      getSessionScenario(sessionId, { minFindings: 2 }).catch(() => null),
+      orFailure(getSessionScenario(sessionId, { minFindings: 2 })),
     ])
       .then(([s, t, g, sc]) => {
         if (!current) return;
         setSummary(s);
         setTimeline(t.series ?? []);
         setBucketSeconds(t.bucket_seconds ?? null);
-        setGraph(g);
-        setScenario(sc);
+        setGraph(g.data);
+        setGraphError(g.failure);
+        setScenario(sc.data);
+        setScenarioError(sc.failure);
         setLoadedFor(sessionId);
         setError('');
       })
@@ -184,15 +231,17 @@ function DashboardPage() {
       await analyseSession(sessionId);
       const [s, t, g, sc] = await Promise.all([
         getSessionSummary(sessionId), getSessionTimeline(sessionId),
-        getSessionGraph(sessionId, { focus: graphFocus }).catch(() => null),
-        getSessionScenario(sessionId, { minFindings: 2 }).catch(() => null),
+        orFailure(getSessionGraph(sessionId, { focus: graphFocus })),
+        orFailure(getSessionScenario(sessionId, { minFindings: 2 })),
       ]);
       setSummary(s);
       setTimeline(t.series ?? []);
-      setGraph(g);
-      setScenario(sc);
-    } catch {
-      setError('Analysis failed.');
+      setGraph(g.data);
+      setGraphError(g.failure);
+      setScenario(sc.data);
+      setScenarioError(sc.failure);
+    } catch (err) {
+      setError(describeError(err, 'Analysis failed.'));
     } finally {
       setAnalysing(false);
     }
@@ -205,6 +254,10 @@ function DashboardPage() {
   const canAnalyse = canActOnEvidence(useCurrentUser());
 
   const totals = summary?.totals;
+  // What the reader could not examine, and what it left out by design.
+  const unread = summary?.session?.unread ?? [];
+  const gaps = unread.filter((item) => item.level !== 'note');
+  const notes = unread.filter((item) => item.level === 'note');
   const severities = summary?.detections_by_severity ?? [];
 
 
@@ -262,6 +315,11 @@ function DashboardPage() {
                 </MenuItem>
               ))}
             </Select>
+            {sessionPages * SESSIONS_PER_PAGE < sessionCount && (
+              <Button size="small" onClick={showOlder} sx={{ fontSize: 12, color: '#076E7C' }}>
+                List older captures ({sessionCount} in all)
+              </Button>
+            )}
             {canAnalyse ? (
               <Button
                 size="small" variant="outlined" onClick={runAnalysis}
@@ -280,7 +338,7 @@ function DashboardPage() {
             )}
             {!switching && summary?.session?.capture_start && (
               <Typography sx={{ fontSize: 12, color: '#5A6068' }}>
-                traffic captured {new Date(summary.session.capture_start).toLocaleString()}
+                traffic captured {ist(summary.session.capture_start)}
                 {' · span '}
                 {/* A missing span is not a span of zero — the same distinction
                     formatBytes and formatCount make in services/forensics.js. */}
@@ -292,6 +350,28 @@ function DashboardPage() {
           </Box>
 
           {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+          {notice && (
+            <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setNotice('')}>{notice}</Alert>
+          )}
+          {!switching && summary?.session?.state === 'failed' && (
+            <Alert severity="error" sx={{ mb: 2, fontSize: 12.5 }}>
+              This capture was not read to the end, so every figure below covers only part
+              of it.{summary.session.error_message ? ` ${summary.session.error_message}` : ''}
+            </Alert>
+          )}
+          {!switching && gaps.length > 0 && (
+            <Alert severity="warning" sx={{ mb: 2, fontSize: 12.5 }}>
+              <strong>Not everything in this capture was read.</strong>
+              <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.2 }}>
+                {gaps.map((item) => <li key={item.code}>{item.text}</li>)}
+              </Box>
+            </Alert>
+          )}
+          {!switching && notes.length > 0 && (
+            <Typography sx={{ fontSize: 12, color: '#5A6068', mb: 2 }}>
+              {notes.map((item) => item.text).join(' ')}
+            </Typography>
+          )}
 
           {loading || switching ? (
             <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1.5, py: 10 }}>
@@ -309,6 +389,7 @@ function DashboardPage() {
               </Typography>
               <Typography sx={{ fontSize: 13, color: '#5A6068' }}>
                 Import one:&nbsp;
+                <a href="/import">Import capture</a>, or{' '}
                 <code>python manage.py import_pcap &lt;file.pcap&gt;</code>
               </Typography>
             </Box>
@@ -345,7 +426,9 @@ function DashboardPage() {
                       zero would print "0 awaiting triage" — a measured claim —
                       when the truth is that the figure never arrived. */}
                   <StatCard title="Findings" primary={formatCount(totals?.detections)}
-                    secondary={`${formatCount(totals?.detections_pending)} awaiting triage`}
+                    secondary={`${formatCount(totals?.detections_pending)} awaiting triage${
+                      totals?.detections_dismissed
+                        ? ` · ${formatCount(totals.detections_dismissed)} dismissed, not counted` : ''}`}
                     color="#8A6100"
                     chart={{ kind: 'bars', series: severitySeries }}
                     caption={severitySeries.length ? 'By severity' : null} />
@@ -368,11 +451,17 @@ function DashboardPage() {
                     Each circle is a machine. Lines are conversations between
                     them; red lines carry something a rule flagged.
                   </Typography>
-                  <NetworkGraph
-                    data={graph}
-                    focus={graphFocus}
-                    onFocusChange={setGraphFocus}
-                  />
+                  {graphError ? (
+                    <Alert severity="error" sx={{ fontSize: 12.5 }}>
+                      The diagram could not be loaded. {graphError}
+                    </Alert>
+                  ) : (
+                    <NetworkGraph
+                      data={graph}
+                      focus={graphFocus}
+                      onFocusChange={setGraphFocus}
+                    />
+                  )}
                 </Box>
 
                 {/* Watching an interface as traffic happens. Above the
@@ -390,7 +479,7 @@ function DashboardPage() {
                 {/* The diagram says who talked to whom; this says in what
                     order. Directly beneath it because that is the order the
                     two questions arrive in. */}
-                {scenario && (
+                {(scenario || scenarioError) && (
                   <Box sx={{ ...PANEL, mb: 2.5 }}>
                     <Typography sx={{ fontSize: 13, color: '#2B3138', mb: 0.3, fontWeight: 600 }}>
                       What happened, in order
@@ -400,7 +489,11 @@ function DashboardPage() {
                       kill chain. A sequence of observations — not a proof that
                       one step caused the next.
                     </Typography>
-                    <AttackScenario data={scenario} />
+                    {scenarioError ? (
+                      <Alert severity="error" sx={{ fontSize: 12.5 }}>
+                        The sequence could not be loaded. {scenarioError}
+                      </Alert>
+                    ) : <AttackScenario data={scenario} />}
                   </Box>
                 )}
 

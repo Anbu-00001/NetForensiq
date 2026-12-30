@@ -8,6 +8,7 @@ import {
   INK, INK_SOFT, GREY, GREY_MUTED, RULE, RULE_STRONG, PANEL, PAPER,
   CRITICAL, HIGH, MEDIUM, LOW, INTACT, MONO,
 } from '../../theme/tokens';
+import { istParts } from '../../utils/time';
 
 /**
  * The rest of the operator strip: what is owed, what is being recorded, and
@@ -277,10 +278,7 @@ export function CaptureHealth() {
   const capture = posture.capture;
   const store = posture.store;
 
-  const observed = capture?.observed_at ? new Date(capture.observed_at) : null;
-  const asOf = observed
-    ? `${String(observed.getHours()).padStart(2, '0')}:${String(observed.getMinutes()).padStart(2, '0')}`
-    : null;
+  const asOf = istParts(capture?.observed_at)?.time.slice(0, 5);
 
   const diskTone = { critical: CRITICAL, warning: MEDIUM, ok: GREY_MUTED }[store?.level]
     ?? GREY_MUTED;
@@ -314,7 +312,7 @@ export function CaptureHealth() {
               stopped advancing four minutes ago. */}
           <Typography sx={{ fontSize: 9.5, color: GREY_MUTED, lineHeight: 1.3 }}>
             {capture.session.interface || capture.session.source_type}
-            {asOf ? ` · counted at ${asOf}` : ''}
+            {asOf ? ` · counted at ${asOf} IST` : ''}
           </Typography>
         </Box>
       ) : (

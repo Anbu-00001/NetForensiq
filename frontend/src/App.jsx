@@ -8,6 +8,7 @@ import StatusPage from './pages/StatusPage';
 import DashboardPage from './pages/DashboardPage';
 import DetectionsPage from './pages/DetectionsPage';
 import EvidencePage from './pages/EvidencePage';
+import CasesPage from './pages/CasesPage';
 import ApprovalsPage from './pages/ApprovalsPage';
 import ImportPage from './pages/ImportPage';
 import SignInLogPage from './pages/SignInLogPage';
@@ -45,6 +46,14 @@ function App() {
           element={
             <ProtectedRoute>
               <DetectionsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/cases"
+          element={
+            <ProtectedRoute>
+              <CasesPage />
             </ProtectedRoute>
           }
         />

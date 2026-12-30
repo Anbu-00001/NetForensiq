@@ -141,10 +141,76 @@ function Exchange({ transcript }) {
   );
 }
 
+function Headers({ headers }) {
+  const [open, setOpen] = useState(false);
+  const entries = Object.entries(headers ?? {});
+  if (!entries.length) return null;
+  return (
+    <Box>
+      <Button size="small" onClick={() => setOpen(!open)} aria-expanded={open}
+        sx={{ fontSize: 11, p: 0, minWidth: 0, textTransform: 'none', color: CYAN }}>
+        {open ? 'Hide' : 'Show'} {entries.length} header(s)
+      </Button>
+      {open && entries.map(([name, value]) => (
+        <Typography key={name} component="div" sx={{ fontFamily: MONO, fontSize: 11.5, color: INK_SOFT, wordBreak: 'break-all' }}>
+          {name}: {/^(proxy-)?authorization$|cookie/i.test(name) ? <Sensitive value={String(value)} /> : String(value)}
+        </Typography>
+      ))}
+    </Box>
+  );
+}
+
+/** Each HTTP request with the response it got. A connection carries many. */
+function HttpExchanges({ transcript }) {
+  const exchanges = transcript.exchanges ?? [];
+  if (!exchanges.length) return null;
+  return (
+    <Box sx={{ border: `1px solid ${RULE}`, borderRadius: 1, overflow: 'hidden', backgroundColor: '#FFFFFF' }}>
+      {exchanges.map((x, index) => (
+        <Box key={index} sx={{ borderTop: index ? `1px solid ${RULE}` : 'none' }}>
+          <Line direction="client">
+            <Typography component="div" sx={{ fontFamily: MONO, fontSize: 12.5, color: INK, wordBreak: 'break-all' }}>
+              {x.request?.method
+                ? <><b>{x.request.method}</b> {x.request.target}</>
+                : 'The request was not captured.'}
+            </Typography>
+            <Headers headers={x.request_headers} />
+          </Line>
+          <Line direction="server">
+            <Typography component="div" sx={{ fontFamily: MONO, fontSize: 12.5, color: GREY }}>
+              {x.response?.status
+                ? <><b>{x.response.status}</b> {x.response.reason} · {x.response_body_bytes.toLocaleString()} bytes</>
+                : 'The response was not captured.'}
+            </Typography>
+            <Headers headers={x.response_headers} />
+            {x.response_body_preview && (
+              <Box component="pre" sx={{
+                m: 0, mt: 0.5, fontFamily: MONO, fontSize: 11.5, color: INK_SOFT,
+                whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: 180, overflow: 'auto',
+              }}>
+                {x.response_body_preview}{x.response_body_truncated ? '\n[cut here]' : ''}
+              </Box>
+            )}
+          </Line>
+        </Box>
+      ))}
+      {transcript.exchanges_not_shown > 0 && (
+        <Typography sx={{ fontSize: 12, color: MEDIUM, p: 1 }}>
+          {transcript.exchanges_not_shown} more exchange(s) on this connection are not shown.
+        </Typography>
+      )}
+    </Box>
+  );
+}
+
 function Summary({ transcript }) {
   const rows = [
-    ['Accounts used', (transcript.accounts_used ?? []).join(', ')],
+    ['Signed in as', (transcript.accounts_used ?? []).join(', ')],
+    ['Sign-in refused', (transcript.accounts_refused ?? []).join(', ')],
+    ['Sign-in tried, answer not captured', (transcript.accounts_unconfirmed ?? []).join(', ')],
     ['Files transferred', (transcript.files_transferred ?? []).join(', ')],
+    ['Transfers refused', (transcript.files_refused ?? []).join(', ')],
+    ['Transfers asked for, answer not captured', (transcript.files_unconfirmed ?? []).join(', ')],
     ['Senders', (transcript.senders ?? []).join(', ')],
     ['Recipients', (transcript.recipients ?? []).join(', ')],
   ].filter(([, value]) => value);
@@ -247,6 +313,7 @@ function SessionTranscript({ flowId }) {
         <>
           <Summary transcript={transcript} />
           <Exchange transcript={transcript} />
+          <HttpExchanges transcript={transcript} />
           {transcript.note && (
             <Typography sx={{ fontSize: 11.5, color: GREY, mt: 1 }}>
               {transcript.note}

@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  Box, Typography, Chip, Button, CircularProgress, Alert, Collapse, TextField,
+  Box, Typography, Chip, Button, CircularProgress, Alert, Collapse, MenuItem, TextField,
 } from '@mui/material';
 import Sidebar from '../components/layout/Sidebar';
 import ClassificationBanner, { BANNER_HEIGHT } from '../components/layout/ClassificationBanner';
 import TopBar from '../components/layout/TopBar';
+import ListControls from '../components/common/ListControls';
+import HandoverPanel from '../components/evidence/HandoverPanel';
 import {
   listEvidence, getEvidence, getCustodyChain, verifyEvidence, unwrap, formatBytes,
   downloadCasePackage,
-  listCertificates, issueCertificate, signCertificatePartB, downloadCertificatePdf,
+  listCertificatesFor, issueCertificate, signCertificatePartB, downloadCertificatePdf,
 } from '../services/forensics';
 import { useCurrentUser, canActOnEvidence } from '../services/session';
 import { describeError } from '../services/api';
 import { GUJARATI } from '../i18n/gujarati';
+import { ist } from '../utils/time';
+import { visible } from '../utils/visible';
 
 const STATUS_STYLE = {
   // Not "hash verified": the status does not say when the hash was last checked.
@@ -65,14 +70,14 @@ function Hash({ label, value }) {
  * in charge of the device AND an expert, so a certificate signed by one
  * account is incomplete and is shown as a draft until countersigned.
  */
-function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }) {
+function CertificatePanel({ record, certificates, onChanged, onRefused, canAct, user }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [expert, setExpert] = useState({ name: '', designation: '', qualification: '' });
-  const [partA, setPartA] = useState({ name: '', designation: '', organisation: '' });
+  const [partA, setPartA] = useState({ name: '', designation: '', organisation: '', relationship: '' });
   const [showPartA, setShowPartA] = useState(false);
 
-  const mine = certificates.filter((c) => c.evidence === record.id);
+  const mine = (certificates ?? []).filter((c) => c.evidence === record.id);
 
   const run = async (key, fn) => {
     setBusy(key);
@@ -81,7 +86,7 @@ function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }
       await fn();
       await onChanged();
     } catch (e) {
-      setError(e?.response?.data?.detail ?? 'Request failed');
+      setError(describeError(e, 'The request did not complete.'));
       // A refusal can mean the integrity check failed and the exhibit is now
       // marked altered; without this the card would go on saying "Sealed".
       await onRefused();
@@ -150,6 +155,19 @@ function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }
                 }}
               />
             ))}
+            <TextField
+              select size="small" value={partA.relationship}
+              onChange={(ev) => setPartA({ ...partA, relationship: ev.target.value })}
+              slotProps={{
+                select: { displayEmpty: true, 'aria-label': 'The device was, by you' },
+              }}
+              sx={{ minWidth: 190, '& .MuiInputBase-input': { fontSize: 12, color: '#111315' } }}
+            >
+              <MenuItem value="" sx={{ fontSize: 12 }}>The device was… (tick by hand)</MenuItem>
+              {['owned', 'maintained', 'managed', 'operated'].map((value) => (
+                <MenuItem key={value} value={value} sx={{ fontSize: 12 }}>{`${value} by me`}</MenuItem>
+              ))}
+            </TextField>
             <Button
               size="small" variant="outlined"
               disabled={busy === 'issue' || !partA.name.trim()}
@@ -158,6 +176,7 @@ function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }
                   part_a_name: partA.name,
                   part_a_designation: partA.designation,
                   part_a_organisation: partA.organisation,
+                  part_a_relationship: partA.relationship,
                 });
                 setShowPartA(false);
               })}
@@ -171,7 +190,11 @@ function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }
 
       {error && <Alert severity="error" sx={{ mb: 1.5, fontSize: 12 }}>{error}</Alert>}
 
-      {!mine.length ? (
+      {certificates === null ? (
+        <Typography sx={{ fontSize: 12, color: '#8A6100' }}>
+          The certificates could not be read, so it is not known whether any was issued.
+        </Typography>
+      ) : !mine.length ? (
         <Typography sx={{ fontSize: 12, color: '#5A6068' }}>
           None issued. Issuing re-verifies the hash first and refuses if it no longer matches.
         </Typography>
@@ -204,7 +227,18 @@ function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }
             </Button>
           </Box>
 
-          {!c.is_complete && canAct && (
+          {!c.is_complete && !c.may_countersign && c.part_a_user !== user?.id && (
+            <Typography sx={{ fontSize: 11.5, color: '#5A6068', mt: 0.8 }}>
+              Part B is signed by the FSL examiner.
+            </Typography>
+          )}
+          {!c.is_complete && c.part_a_user === user?.id && (
+            <Typography sx={{ fontSize: 11.5, color: '#5A6068', mt: 0.8 }}>
+              You signed Part A. Part B is signed by the FSL examiner: section 63(4) requires
+              a different person.
+            </Typography>
+          )}
+          {!c.is_complete && c.may_countersign && (
             <Box sx={{ mt: 1.2, display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
               {['name', 'designation', 'qualification'].map((field) => (
                 <TextField
@@ -240,8 +274,9 @@ function CertificatePanel({ record, certificates, onChanged, onRefused, canAct }
   );
 }
 
-function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, canAct }) {
+function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, canAct, user }) {
   const [chain, setChain] = useState(null);
+  const [chainError, setChainError] = useState('');
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [check, setCheck] = useState(null);
@@ -256,7 +291,14 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
   const toggle = async () => {
     const next = !open;
     setOpen(next);
-    if (next && !chain) setChain(await getCustodyChain(record.id));
+    if (next && !chain) {
+      setChainError('');
+      try {
+        setChain(await getCustodyChain(record.id));
+      } catch (err) {
+        setChainError(describeError(err, 'The chain of custody could not be read.'));
+      }
+    }
   };
 
   const runVerify = async () => {
@@ -287,6 +329,14 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
     }
   };
 
+  const reloadChain = async () => {
+    try {
+      setChain(await getCustodyChain(record.id));
+    } catch (err) {
+      setChainError(describeError(err, 'The chain of custody could not be read.'));
+    }
+  };
+
   const refreshRecord = async () => {
     try {
       onUpdated(await getEvidence(record.id));
@@ -310,7 +360,7 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
       // The export is itself a custody entry, so the chain has moved on.
       if (open) setChain(await getCustodyChain(record.id));
     } catch (err) {
-      setExportError(err?.response?.data?.detail || 'The package could not be exported.');
+      setExportError(describeError(err, 'The package could not be exported.'));
     } finally {
       setBusy(false);
     }
@@ -367,10 +417,11 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
         )}
 
         <Typography sx={{ fontSize: 12.5, color: '#5A6068', mb: 1.5 }}>
-          {record.original_filename} · {formatBytes(record.file_size_bytes)}
-          {record.case_reference ? ` · case ${record.case_reference}` : ''}
+          {visible(record.original_filename)} · {formatBytes(record.file_size_bytes)}
+          {record.case_number ? ` · case ${record.case_number}`
+            : record.case_reference ? ` · case ${record.case_reference}` : ''}
           {record.status === 'sealed' && (record.last_verified_at
-            ? ` · hash last matched ${new Date(record.last_verified_at).toLocaleString()}`
+            ? ` · hash last matched ${ist(record.last_verified_at)}`
             : ' · no hash check recorded')}
         </Typography>
 
@@ -401,7 +452,19 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
           )}
         </Box>
 
+        {record.same_file_as?.length > 0 && (
+          <Alert severity="warning" sx={{ mb: 1.5, fontSize: 12 }}>
+            The same file is also sealed as {record.same_file_as.join(', ')}. Say which number
+            is used before either is relied on.
+          </Alert>
+        )}
+
         <Hash label="SHA-256 (primary)" value={record.sha256_hash} />
+        {record.scene_digest && (
+          <Typography sx={{ fontSize: 11.5, color: '#1B6E3C', mb: 0.8 }}>
+            Matched the hash noted when it was seized.
+          </Typography>
+        )}
         <Hash label="MD5 (Schedule also lists MD5; never relied on alone)" value={record.md5_hash} />
 
         <CertificatePanel
@@ -410,10 +473,12 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
           onChanged={onCertificatesChanged}
           onRefused={refreshRecord}
           canAct={canAct}
+          user={user}
         />
 
         <Collapse in={open}>
           <Box sx={{ mt: 2 }}>
+            {chainError && <Alert severity="error" sx={{ mb: 1.5, fontSize: 12 }}>{chainError}</Alert>}
             {chain && (
               <>
                 <Alert
@@ -424,6 +489,9 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
                     ? 'Custody chain intact — every entry re-derives from its predecessor.'
                     : `Custody chain BROKEN: ${chain.problems.join('; ')}`}
                 </Alert>
+                {(chain.clock_notes ?? []).map((note) => (
+                  <Alert key={note} severity="warning" sx={{ mb: 1.5, fontSize: 12.5 }}>{note}</Alert>
+                ))}
                 {chain.events.map((e) => (
                   <Box key={e.id} sx={{
                     display: 'flex', gap: 1.5, py: 1,
@@ -444,11 +512,12 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
                       </Typography>
                       <Typography sx={{ fontSize: 10.5, fontFamily: 'monospace',
                         color: '#5A6068', wordBreak: 'break-all' }}>
-                        {new Date(e.timestamp).toLocaleString()} · hash {e.entry_hash?.slice(0, 24)}…
+                        {ist(e.timestamp)} · hash {e.entry_hash?.slice(0, 24)}…
                       </Typography>
                     </Box>
                   </Box>
                 ))}
+                {canAct && <HandoverPanel record={record} onRecorded={reloadChain} />}
               </>
             )}
           </Box>
@@ -458,37 +527,65 @@ function ExhibitCard({ record, onUpdated, certificates, onCertificatesChanged, c
   );
 }
 
+const PAGE_SIZE = 25;
+
 function EvidencePage() {
   // Clearance decides which controls exist at all. An interface that renders
   // a button returning 403 is a fake affordance; the server is the guard, but
   // the officer should not be invited to press something they cannot do.
-  const canAct = canActOnEvidence(useCurrentUser());
+  const user = useCurrentUser();
+  const canAct = canActOnEvidence(user);
+  // In the address, so that a page of results can be linked to and reloaded.
+  const [params, setParams] = useSearchParams();
+  const search = params.get('search') ?? '';
+  const page = Math.max(1, Number.parseInt(params.get('page') ?? '1', 10) || 1);
   const [records, setRecords] = useState([]);
+  const [count, setCount] = useState(null);
+  // null means they could not be read, which is not the same as none.
   const [certificates, setCertificates] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const refreshCertificates = () =>
-    listCertificates()
-      .then((d) => setCertificates(unwrap(d)))
-      .catch((err) => setError(describeError(err, 'Could not refresh certificates.')));
+  const show = (next) => {
+    const wanted = { search, page, ...next };
+    const address = {};
+    if (wanted.search) address.search = wanted.search;
+    if (wanted.page > 1) address.page = String(wanted.page);
+    setParams(address);
+  };
+
+  const readCertificates = useCallback((ids) =>
+    listCertificatesFor(ids)
+      .then(setCertificates)
+      .catch((err) => {
+        setCertificates(null);
+        setError(describeError(err, 'Could not read the certificates.'));
+      }), []);
 
   useEffect(() => {
     let live = true;
     // Without a catch here a failed request — a 429, a stopped backend —
     // became an unhandled rejection and the page rendered an empty evidence
     // register with no explanation, which reads as "there is no evidence".
-    Promise.all([listEvidence(), listCertificates()])
-      .then(([e, c]) => {
+    listEvidence({ page, page_size: PAGE_SIZE, ...(search ? { search } : {}) })
+      .then(async (data) => {
         if (!live) return;
-        setRecords(unwrap(e));
-        setCertificates(unwrap(c));
+        const found = unwrap(data);
         setError('');
+        await readCertificates(found.map((r) => r.id));
+        if (!live) return;
+        setRecords(found);
+        setCount(data.count ?? found.length);
       })
-      .catch((err) => { if (live) setError(describeError(err, 'Could not load the evidence register.')); })
+      .catch((err) => {
+        if (!live) return;
+        setRecords([]);
+        setCount(null);
+        setError(describeError(err, 'Could not load the evidence register.'));
+      })
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, []);
+  }, [page, search, readCertificates]);
 
   const replace = (updated) =>
     setRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
@@ -525,21 +622,33 @@ function EvidencePage() {
 
           {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
+          <ListControls
+            key={search}
+            label="Search the evidence register"
+            placeholder="Exhibit, file name, case, FIR or SHA-256"
+            noun="exhibits" search={search} count={count} page={page} pageSize={PAGE_SIZE}
+            onSearch={(value) => show({ search: value, page: 1 })}
+            onPage={(value) => show({ page: value })}
+          />
+
           {loading ? (
             <Box sx={{ display: 'flex', justifyContent: 'center', py: 8 }}>
               <CircularProgress sx={{ color: '#076E7C' }} />
             </Box>
           ) : !records.length ? (
-            <Alert severity="info">
-              No exhibits registered yet.
-            </Alert>
+            !error && (
+              <Alert severity="info">
+                {search ? `No exhibit matches “${search}”.` : 'No exhibits registered yet.'}
+              </Alert>
+            )
           ) : (
             records.map((r) => (
               <ExhibitCard
                 key={r.id} record={r} onUpdated={replace}
                 certificates={certificates}
-                onCertificatesChanged={refreshCertificates}
+                onCertificatesChanged={() => readCertificates(records.map((x) => x.id))}
                 canAct={canAct}
+                user={user}
               />
             ))
           )}
