@@ -133,4 +133,7 @@ On 29 Dec 2026, on the author's laptop:
   and dismissed findings, which pass there on their own, and 2 for the rate table, which were run on
   SQLite only.
 * Browser: 87 tests, 86 pass and 1 is skipped. Verifier: 29 tests, 28 pass and 1 is skipped.
-* The CI jobs were rehearsed from a clean copy. They have not run on GitHub.
+* CI on GitHub, first run on 30 Dec 2026: backend, PostgreSQL, verifier and offline bundle passed. The
+  browser job did not start its tests: Vite listened on another address than the one they waited for,
+  now pinned. The informational dependency job lists CVE-2026-137940 in Pillow, which has no fixed
+  release; it needs `ImageMath`, which nothing here calls.

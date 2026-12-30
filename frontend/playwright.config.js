@@ -25,7 +25,9 @@ export default defineConfig({
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
   ],
   webServer: {
-    command: 'npm run dev -- --port 5199 --strictPort',
+    // Left to itself Vite listens on whatever `localhost` resolves to first, which
+    // was ::1 on GitHub's runner, and the wait below then timed out.
+    command: 'npm run dev -- --host 127.0.0.1 --port 5199 --strictPort',
     env: { VITE_API_BASE: 'http://127.0.0.1:8011/api' },
     url: 'http://127.0.0.1:5199',
     reuseExistingServer: false,
