@@ -34,14 +34,19 @@ In scope, in rough order of seriousness:
 The APK engine reads Android malware by design. It never executes it: there is
 no Android runtime, and an APK on Linux is an inert archive. What the engine is
 exposed to is its parsers reading attacker-chosen bytes, so the design is built
-around that:
+around that. The first and third points are about the research corpus. **An APK
+uploaded through the application is different**: it is written to a private
+temporary folder, examined by a separate process on the same machine under the
+limits in the last point but without the network-less container, sealed in the
+evidence store, and the working copy deleted.
 
-- Samples are stored **encrypted at rest**, as MalwareBazaar's password-protected
-  archives named by SHA-256. No `.apk` sample is written to the host filesystem.
+- Corpus samples are stored **encrypted at rest**, as MalwareBazaar's
+  password-protected archives named by SHA-256. No `.apk` from the corpus is
+  written to the host filesystem.
 - `scripts/fetch_malwarebazaar_corpus.py` **refuses to write inside a git work
   tree**, so a sample cannot be committed by accident. `.gitignore` excludes
   `*.apk`, the corpora, captures, evidence and keys as a second line.
-- Samples are decrypted and examined only inside a container started with
+- Corpus samples are decrypted and examined only inside a container started with
   `--network none --read-only --cap-drop ALL --security-opt no-new-privileges`,
   a memory cap, and a `noexec` tmpfs — see `scripts/analyse_untrusted.sh`.
 - Each examination runs under `RLIMIT_AS` and `RLIMIT_CPU`, so a decompression

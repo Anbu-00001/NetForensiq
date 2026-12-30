@@ -56,6 +56,12 @@ and SHA-256 of every file are recorded in `data/sources.json`.
 | `public_suffix_list.dat` | [Mozilla Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat), version `2026-09-18_18-42-54_UTC`, commit `ff02362b20e2`, SHA-256 `330c1c71…d261d261` | MPL-2.0 | Shipped unmodified, as a separate file. Used by `capture/psl.py` to group DNS queries by registered domain; the version is recorded on every DNS finding. |
 | `rule_base_rates.json` | Measured by this project (research/158) | MIT | How often each network rule fires on ordinary and on attack traffic. Written by `scripts/rule_base_rate_report.py --emit`; never edited by hand. |
 
+## Bundled fonts (`backend/evidence/fonts/`)
+
+| Font | Source | Licence | Notes |
+|---|---|---|---|
+| Noto Sans Gujarati, Noto Sans Devanagari (Regular, Bold) | [Noto fonts](https://github.com/notofonts), from the Debian package `fonts-noto-core` | OFL-1.1, text in `OFL.txt` beside them | Unmodified. Names and places in the printed documents. Letters are joined by HarfBuzz (MIT), from the copy inside the Pillow wheel or the system's. ReportLab would use `uharfbuzz`, which is Apache-2.0 and is not used, for the reason at the top of this file. |
+
 ## Bundled in the offline verifier (`verifier/`)
 
 | Component | Version | Licence | Notes |

@@ -248,20 +248,21 @@ hashes and custody logs, the package-signing key and, unless you pass
 left in `netforensiq_evidence` belong to no record and may never be readable again. (Until
 28 Dec 2026 this section said the opposite.)
 
-Copy both volumes first unless you are certain nothing on them is evidence. The copies
-include the keys, so store them as you would the evidence:
+Make a backup first unless you are certain nothing on them is evidence:
 
 ```bash
-docker stop netforensiq
-mkdir -p backup && chmod 700 backup
-for v in netforensiq_db netforensiq_evidence; do
-  docker run --rm --user 0 --entrypoint tar -v "$v":/v:ro -v "$PWD/backup":/out netforensiq:1.1 \
-    -czf "/out/$v.tar.gz" -C /v .
-done
-ls -l backup        # two files, neither empty
+docker exec netforensiq python manage.py backup_lab /tmp/backup --keys-to /tmp/keys
+docker cp netforensiq:/tmp/backup ./lab-backup
+docker cp netforensiq:/tmp/keys   ./lab-keys       # keep these somewhere else
+docker exec netforensiq rm -r /tmp/backup /tmp/keys
 ```
 
-If you pass `EVIDENCE_ENCRYPTION_KEY`, it is in neither copy; keep it separately. Then:
+The first command reads everything back and prints the manifest's SHA-256; note it down. To put
+the backup into an installation with no cases in it, copy both folders in and run
+`manage.py restore_lab /tmp/backup --keys-from /tmp/keys`. When `EVIDENCE_ENCRYPTION_KEY` is
+given to the container, give the new container the same one.
+
+Then:
 
 ```bash
 docker rm -f netforensiq
@@ -282,7 +283,7 @@ Netforensiq@2026
 | Username | Role | Clearance | What they can do that others cannot |
 |---|---|---|---|
 | `investigator` | Investigator | Can act on evidence | Run detection, triage findings, seal exhibits, sign **Part A** of the certificate |
-| `expert` | Investigator | Can act on evidence | The same permissions — but a *different person*, which is what lets them countersign **Part B**. BSA 2023 s.63(4) requires two people, not two permission levels, and the service layer refuses a certificate signed twice by one account |
+| `expert` | Expert | Can act on evidence | Countersigns **Part B** of the certificate. An investigator cannot, unless an administrator makes them the expert on that case. BSA 2023 s.63(4) requires two people, and the service layer refuses a certificate signed twice by one account |
 | `commander` | Admin | Full | Everything above, plus approving who may hold an account at all |
 | `viewer` | Viewer | Read-only | Reads the register and the findings. Never shown a control they cannot use, and **cannot read a reconstructed conversation** — message content is privileged even on a GET |
 | `pending-applicant` | — | None | Exists to make the approval queue non-empty. **Sign-in fails on purpose**: an unapproved account cannot reach anything |

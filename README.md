@@ -9,7 +9,7 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev)
 [![Scapy](https://img.shields.io/badge/Scapy-2.7-F7931E?style=flat-square)](https://scapy.net)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docker.com)
-[![Tests](https://img.shields.io/badge/tests-949_passing-1B6E3C?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-1146_passing-1B6E3C?style=flat-square)](#tests)
 [![CI](https://github.com/Anbu-00001/NetForensiq/actions/workflows/ci.yml/badge.svg)](https://github.com/Anbu-00001/NetForensiq/actions/workflows/ci.yml)
 [![Outbound](https://img.shields.io/badge/Outbound_connections-none_by_default-1B6E3C?style=flat-square)](#runs-without-a-network)
 [![BSA §63](https://img.shields.io/badge/BSA_2023_§63-certificate_form%2C_not_legally_reviewed-6B3FA0?style=flat-square)](#bsa-section-63-certificates)
@@ -54,7 +54,7 @@ Real captures of the running interface, taken on the isolated air-gapped stack w
 <table>
 <tr>
 <td width="50%"><img src="docs/screenshots/02-dashboard.png" alt="Dashboard showing a real infection capture: packet and flow counts, DNS names, flagged flows and the topology of who talked to whom"><br><sub><b>Dashboard.</b> A real XWorm/AsyncRAT infection capture: one implicated machine, its peers, and the conversations a rule flagged.</sub></td>
-<td width="50%"><img src="docs/screenshots/03-finding-with-error-rate.png" alt="A finding opened to show the rule's measured error rate on ordinary traffic"><br><sub><b>A finding, with its error rate.</b> "How often this rule is wrong": 2 of 22 ordinary captures, 4 of 8 attack captures, and why that makes it a lead and not a conclusion.</sub></td>
+<td width="50%"><img src="docs/screenshots/03-finding-with-error-rate.png" alt="A finding opened to show the rule's measured error rate on ordinary traffic"><br><sub><b>A finding, with its error rate.</b> "How often this rule is wrong": 2 of 22 ordinary captures, 4 of 8 attack captures, and why that makes it a lead and not a conclusion. (Picture from before the rates were measured again on 29 Dec 2026.)</sub></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/04-evidence-export.png" alt="Evidence register with the Export signed package button and the signing key fingerprint"><br><sub><b>Evidence register.</b> "Export signed package" appends a custody entry, then shows the key fingerprint to give the recipient by another route.</sub></td>
@@ -150,7 +150,7 @@ docker run -d --name netforensiq --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -v netforensiq_db:/app/data \
   -v netforensiq_evidence:/app/evidence_store \
-  -e SECRET_KEY="change-me-before-real-use" \
+  -e SECRET_KEY="$(openssl rand -base64 48)" \
   -e ALLOWED_HOSTS=127.0.0.1,localhost \
   -e SQLITE_NAME=/app/data/netforensiq.sqlite3 \
   netforensiq:latest
@@ -182,9 +182,23 @@ docker exec netforensiq python manage.py seed_demo
 | `HTTPS_ONLY=true` | Redirects HTTP, makes the session and CSRF cookies secure-only, sends HSTS | off: it would lock a browser out of plain-HTTP loopback |
 | `SECURE_HSTS_SECONDS` | How long browsers are told to insist on HTTPS; they keep it and it cannot be withdrawn | 3600 |
 | `TRUSTED_PROXY_COUNT` | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` may be believed; also needed with `HTTPS_ONLY` behind a TLS-terminating proxy | 0 |
+| `CASE_ACCESS=assigned` | Each case, its exhibits, captures, findings and samples are seen only by the officers on it and administrators. An exhibit under no case is seen by whoever took it in and administrators | `open`: every approved account sees every case |
+| `TOKEN_REFRESH_THROTTLE_RATE` | Session renewals per hour per address | `600/hour` |
 | `ADMIN_ENABLED=false` | Removes Django's `/admin/` site, which the interface does not use | `true` |
 
 With `HTTPS_ONLY=true`, `manage.py check --deploy` reports two warnings, `SECURE_HSTS_INCLUDE_SUBDOMAINS` and `SECURE_HSTS_PRELOAD`; they are left unset on purpose, because each commits every subdomain of the host name (or the browsers' preload list) to HTTPS. `docker-compose.yml` now mounts `/app/data`, where the evidence key, the signing key and the update trust list live; before 9 Nov 2026 it did not, and recreating the container deleted them ([research/170](research/170_MINOR_FIXES_FROM_REVIEW_AND_AUDIT.md)).
+
+**The first administrator.** `manage.py createsuperuser` asks for a badge number and makes an account that can sign in. Everyone else applies on the sign-in page and is approved there.
+
+**Backup, restore, start again.**
+
+```bash
+python manage.py backup_lab  /media/usb1/lab-29dec --keys-to /media/usb2/keys   # or --without-keys
+python manage.py restore_lab /media/usb1/lab-29dec --keys-from /media/usb2/keys # into an empty installation
+python manage.py reset_lab   --backup /media/usb1/lab-29dec --yes-delete-everything
+```
+
+A backup is the database, the evidence store and the applied updates, read back and hashed after copying. The keys go somewhere else on purpose: beside the store they would undo the encryption, and without them no exhibit opens, so the command insists on being told which you want. A restore checks every file and every custody log. A reset refuses unless the backup it is given is whole and current, and it keeps the keys. With Docker, see [RUN_OFFLINE.md](RUN_OFFLINE.md).
 
 ---
 
@@ -226,18 +240,19 @@ flowchart TD
 
 ### Why provenance has no default
 
-A default would mean the system deciding, on an officer's behalf, **what a file is** — and the only safe default makes the feature useless. Three declarations, each printed on the certificate:
+A default would mean the system deciding, on an officer's behalf, **what a file is** — and the only safe default makes the feature useless. Four declarations, each printed on the certificate:
 
 ```mermaid
 graph LR
     SZ["<b>SEIZED</b><br/>captured from a network<br/>under investigation<br/><i>→ this is evidence</i>"]
+    PR["<b>PRODUCED</b><br/>handed over by its holder,<br/>for example on a notice<br/><i>→ this is evidence</i>"]
     RF["<b>REFERENCE</b><br/>real traffic from a<br/>published corpus<br/><i>→ real, but not evidence</i>"]
     SY["<b>SYNTHETIC</b><br/>generated for demonstration<br/><i>→ never presentable</i>"]
 
     classDef sz fill:#FDECEA,stroke:#B3261E,stroke-width:3px,color:#5C0F0A
     classDef rf fill:#FFF4E5,stroke:#B35C00,stroke-width:2px,color:#3D2200
     classDef sy fill:#EEF2F7,stroke:#4A5568,stroke-width:2px,color:#1A202C
-    class SZ sz
+    class SZ,PR sz
     class RF rf
     class SY sy
 ```
@@ -286,6 +301,12 @@ Tampering is reported as *"the chain breaks at event 3"* — not a silent boolea
 **A seal check has three answers.** Intact, failed, or not checked. A file that cannot be read (missing, permission denied, disk full while decrypting) or an encrypted store whose key is not configured is reported as not checked and leaves the exhibit's status alone. Until 31 Oct 2026 any of those set the permanent *Integrity check FAILED* status. A failed hash or a failed authentication tag still sets it. The anonymous verify page and the status strip reuse a check made in the last 15 minutes (`SEAL_CHECK_REUSE_SECONDS`) and say when it was made, rather than hashing the whole exhibit for every request; the officer's Verify button always hashes now.
 
 **A lost key is not an altered exhibit.** Each encrypted exhibit records which key sealed it (a hash of the key, never the key). An exhibit checked under a different key is reported as not checked, naming both keys, and keeps its status. Until 23 Nov 2026 a missing key file was silently replaced on the next upload, and every older exhibit then failed under the new key and read *Integrity check FAILED* for good, from the anonymous page as well; a missing signing key was replaced on the next export, so later packages carried a fingerprint matching nothing a court had been given (field audit, F-02). Neither key is generated any more once something depends on it: intake, filing a second opinion and export are refused, with a message saying to restore the key. If it is truly lost, `manage.py replace_lost_key evidence --old-key-is-lost` (or `signing`) makes a new one on purpose, and for the evidence key writes a custody entry on every exhibit sealed under the old one. Exhibits sealed before 23 Nov get their key recorded by migration 0013, but only if their first chunk opens under the configured key; the rest get it at their next successful check.
+
+**The database refuses changes too.** Triggers on the custody table reject every `UPDATE`, `DELETE` and `TRUNCATE`, whatever sends it (SQLite and PostgreSQL). The two exceptions are the ones the application needs: an entry's own hash is set once, and a deleted account is cleared from the entry while its badge stays. Someone who may alter the schema can drop the triggers; the sidebar then says the guard is missing, and the hash chain still shows what was changed. The end of the log (count and last hash) is also printed on the forwarding letter, the investigation report and the custody register, so paper outside the database holds it ([research/173](research/173_THE_REST_OF_THE_AUDIT.md)).
+
+**Analysis and hand-overs are entries.** Every run of the rules is entered with the version, the rule table's SHA-256, the counts and a digest of the findings. The investigation report prints that entry and says so when its findings are not the ones the entry recorded. An officer can record who an exhibit was handed to, why and under which letter. A laboratory that receives an exhibit can add the sender's signed package: once it verifies and describes the same file, the new log names the end of the old one.
+
+**Times that cannot all be right are pointed out.** An entry dated before the one it follows, or a last packet later than the moment of custody, is stated on screen, on the certificate, in the register, in the report and by both package verifiers. It never fails the log: a wrong clock is not tampering. Times on screen are in IST and say so, and exhibit and certificate numbers carry the date in India (until 29 Dec 2026, the date in UTC).
 
 **An exhibit number is never reused.** A number already in use is refused before anything is written, and the sealed copy is created exclusively, so no request can overwrite a file in the store. Until 23 Nov 2026 a duplicate number typed at upload overwrote the existing exhibit's sealed file before the database refused the duplicate, and that exhibit then read *Integrity check FAILED* for good, with nothing in its custody log saying why (field audit, F-01). Installations that ran an earlier version should look for a failed exhibit whose *INTEGRITY FAILED* custody entry gives another exhibit's SHA-256 as the computed hash; no tool for that search ships yet ([research/171](research/171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md)).
 
@@ -369,7 +390,7 @@ flowchart LR
     ENGINE --> IOC["<b>IOC feed match</b><br/><i>only if a feed was imported</i>"]
     ENGINE --> ANOM["<b>Statistical anomaly</b><br/><i>capped MEDIUM · not a rule</i>"]
 
-    BEACON & TUNNEL & EXFIL & RECON & COVERT & IOC --> RATE{"Fired on 0 of 22<br/>ordinary captures?"}
+    BEACON & TUNNEL & EXFIL & RECON & COVERT & IOC --> RATE{"Fired on no ordinary<br/>capture, and seen on an attack<br/>or a feed lookup?"}
     RATE -->|"yes → may corroborate"| CORR["<b>HOST_CORROBORATED</b><br/><i>same host, multiple independent rules</i>"]
     RATE -->|"no → reported with its measured rate"| ATT
     CORR --> ATT["MITRE ATT&amp;CK v19.2"]
@@ -418,7 +439,7 @@ flowchart TD
     CAP["Capabilities<br/><i>neutral inventory</i>"]
     BEH["Behaviours<br/><i>documented combinations</i>"]
     INTEL["Offline intel<br/><i>hash · cert · package</i>"]
-    BASE{"Fired on 0 of 31<br/>legitimate apps?"}
+    BASE{"Fired on 0 of 201<br/>legitimate apps?"}
     T["Evidence tier 0–4"]
 
     Z --> SAFE -->|yes| SEAL --> INT --> ID --> MAP --> CAP --> BEH --> BASE
@@ -471,23 +492,25 @@ The port-scan fix removed seven of eight benign firings **and cost nothing on th
 | `HOST_CORROBORATED` (CRITICAL) fired on ordinary traffic | Only rules measured silent on ordinary traffic may corroborate — the APK engine's bar | 5 → **0** | **0 / 6** |
 | No finding said how often its rule is wrong | Every finding now carries its rule's measured rate, on screen and in the report | — | — |
 
-**Each finding now states its rule's error rate in plain words**, from `backend/capture/data/rule_base_rates.json` — measured on 22 captures of ordinary traffic and 8 of real attacks, never hand-edited:
+**Each finding states its rule's error rate in plain words**, from `backend/capture/data/rule_base_rates.json`. All of it was measured again on 29 Dec 2026, after the fixes in [research/173](research/173_THE_REST_OF_THE_AUDIT.md), and is never hand-edited. The first two columns are the 22 ordinary and 8 attack captures used since September; the next two add the 61 collected later:
 
-| Rule | Ordinary traffic | Attacks | Effect |
-|---|---:|---:|---|
-| `RECON_PORT_SCAN` | 2 / 22 | 4 / 8 | reason to look, cannot corroborate |
-| `COVERT_CHANNEL_UNKNOWN_PORT` | 6 / 22 | 3 / 8 | reason to look, cannot corroborate |
-| `DNS_TUNNEL_LONG_LABEL` | 1 / 22 | 2 / 8 | reason to look, cannot corroborate |
-| `DNS_TUNNEL_SUBDOMAIN_VOLUME` | 2 / 22 | 1 / 8 — a real iodine tunnel, caught | reason to look, cannot corroborate |
-| `EXFIL_VOLUME_ASYMMETRY` | 8 / 22 | 1 / 8 | reason to look, cannot corroborate |
-| `ICMP_TUNNEL_OVERSIZED` | 2 / 22 | 1 / 8 | reason to look, cannot corroborate |
-| `C2_BEACON_KEEPALIVE` | 10 / 22 | **0 / 8** | **shown at LOW** — never seen to fire on an attack |
-| `C2_BEACON_PERIODIC` | 4 / 22 | **0 / 8** | **shown at LOW** — the attack corpus has no connection-per-callback beacon, so it is untested there |
-| `IOC_FEED_MATCH` | 0 / 22 | 0 / 8 | untested; the only rule allowed to corroborate |
+| Rule | Ordinary | Attacks | Ordinary, all 44 | Attacks, all 47 | Effect |
+|---|---:|---:|---:|---:|---|
+| `RECON_PORT_SCAN` | 0 / 22 | 4 / 8 | 3 | 4 | reason to look, cannot corroborate |
+| `COVERT_CHANNEL_UNKNOWN_PORT` | 6 / 22 | 3 / 8 | 11 | 15 | reason to look, cannot corroborate |
+| `DNS_TUNNEL_LONG_LABEL` | 1 / 22 | 2 / 8 | 1 | 7 | reason to look, cannot corroborate |
+| `DNS_TUNNEL_SUBDOMAIN_VOLUME` | 2 / 22 | 1 / 8 — a real iodine tunnel, caught | 2 | 6 | reason to look, cannot corroborate |
+| `EXFIL_VOLUME_ASYMMETRY` | 7 / 22 | **0 / 8** | 13 | 14 | **shown at LOW** — its one attack firing was between two internal addresses |
+| `C2_BEACON_KEEPALIVE` | 10 / 22 | **0 / 8** | 14 | 9 | **shown at LOW** |
+| `C2_BEACON_PERIODIC` | 5 / 22 | **0 / 8** | 8 | 10 | **shown at LOW** |
+| `ICMP_TUNNEL_OVERSIZED` | 0 / 22 | 0 / 8 | 0 | 0 | untested: every earlier firing looked at was an ICMP error message, not a tunnel. Cannot corroborate |
+| `IOC_FEED_MATCH` | 0 / 22 | 0 / 8 | 0 | 0 | untested; a lookup in a published list, and the only rule allowed to corroborate |
+
+The larger set can only restrict a rule. `RECON_PORT_SCAN` became silent on the first 22 captures, which alone would have let it count towards a CRITICAL finding; it still fires on 3 of the 44, so it may not. A rule that has fired on nothing may not count either.
 
 **Still wrong, stated rather than hidden:** "fired on an attack capture" is not "caught the attack" — the long-label rule's wrccdc firing is a CDN name; eight attack captures is thin; browsers' DNS prefetching still looks like a tunnel's loose ends; and 22 captures bound even a silent rule's true benign rate at 12.7%. With every rule firing on some ordinary traffic, `HOST_CORROBORATED` will essentially not fire — correct for a finding that says CRITICAL, until the rules under it are specific.
 
-**Measured again on 91 captures (31 Oct 2026), and a beacon rule that was not shipped.** 22 more captures of ordinary traffic and 39 more attacks (2015–2026, 31 from 2022 or later, mostly Cobalt Strike behind loaders, RATs, Sliver and DNS tunnels) were collected with a manifest of source and hash for each. A beacon rule rebuilt only from published methods (Flare's dominant-interval share, the OS3 floor of 10 callbacks, a coefficient-of-variation test) was frozen on half of the new attacks and measured once on the other half: it fired on 3 of 11 captures with known C2 where the shipped rule fired on 5, and on 6 of 22 ordinary captures where the shipped rule fired on 4. It was not shipped. On all 91, only `DNS_TUNNEL_LONG_LABEL` fires significantly more often on attacks than on ordinary traffic (1 of 44 against 7 of 47, one-sided Fisher exact p = 0.036); `C2_BEACON_PERIODIC` fires on 7 and 8, `C2_BEACON_KEEPALIVE` on 14 and 9. The engine still reads the 30-capture table above, because installing the larger one under the current cap would *raise* the beacon rules' severity; how to cap instead is an open decision ([research/169](research/169_BEACON_RULE_REBUILD_REJECTED.md), table in [`validation/network_rules_91_captures.json`](validation/network_rules_91_captures.json)).
+**Measured again on 91 captures (31 Oct 2026), and a beacon rule that was not shipped.** 22 more captures of ordinary traffic and 39 more attacks (2015–2026, 31 from 2022 or later, mostly Cobalt Strike behind loaders, RATs, Sliver and DNS tunnels) were collected with a manifest of source and hash for each. A beacon rule rebuilt only from published methods (Flare's dominant-interval share, the OS3 floor of 10 callbacks, a coefficient-of-variation test) was frozen on half of the new attacks and measured once on the other half: it fired on 3 of 11 captures with known C2 where the shipped rule fired on 5, and on 6 of 22 ordinary captures where the shipped rule fired on 4. It was not shipped. On all 91, measured again on 29 Dec 2026, only `DNS_TUNNEL_LONG_LABEL` fires significantly more often on attacks than on ordinary traffic (1 of 44 against 7 of 47, one-sided Fisher exact p = 0.036). The engine still decides the LOW cap from the 30-capture columns, because using the larger ones would *raise* the beacon rules' severity; how to cap instead is an open decision ([research/169](research/169_BEACON_RULE_REBUILD_REJECTED.md); October's table is in [`validation/network_rules_91_captures.json`](validation/network_rules_91_captures.json)).
 
 ### The rule that keeps it honest
 
@@ -497,11 +520,11 @@ Measured on that corpus (`backend/apk_engine/data/baselines.json`, regenerate wi
 
 | Signal | Legitimate apps | Malicious sample | Verdict effect |
 |---|---|---|---|
-| Installs packages | **13 / 31** | yes | capability only |
-| Creates a VPN interface | **4 / 31** | yes | capability only |
-| **Installs a package while routing all traffic into its own VPN** | **0 / 31** | yes | **raises to tier 3** |
-| Forged ZIP / AXML headers | **0 / 31** | yes | raises to tier 2 |
-| Disables its own launcher icon | **1 / 31** | no | reported, cannot raise |
+| Installs packages | **19 / 201** | yes | capability only |
+| Creates a VPN interface | **5 / 201** | yes | capability only |
+| **Installs a package while routing all traffic into its own VPN** | **0 / 201** | yes | **raises to tier 3** |
+| Forged ZIP / AXML headers (ten indicators) | **0 / 201** | yes | raises to tier 2 |
+| Disables its own launcher icon | **1 / 201** | no | reported, cannot raise |
 
 The judge's sample from KANAD S.H.I.E.L.D. 2026 (`com.mrram.loader`, delivered as "PENSION CARD VERIFICATION") reaches **tier 3 — Hostile downloader**, on its own `MainActivity` feeding a `PackageInstaller` session while `InstallVpnService` routes `0.0.0.0/0` and `::/0` into a local VPN, plus a Cloudflare quick-tunnel stage-2 URL and five forged-header indicators. Flipkart reaches **tier 1**. Under the previous additive score it was the other way round: Flipkart scored 100/100 "Remote access trojan", on a root *check* inside NPCI's UPI library.
 
@@ -516,6 +539,8 @@ Both halves were measured, on corpora kept apart before anything was examined, b
 | **Detection — both unseen sets together** | **200** | **116 / 200 = 58.0%** (95% CI 50.8–64.9) |
 | **False positives — unseen legitimate apps** | 100 F-Droid APKs sampled with a new seed, examined only after the last engine change; re-checked on the shipped engine | **0 / 89 examined** (one-sided 95% bound 3.3%); 11 could not be examined and are not counted as clean |
 | In-sample, for comparison only | the 200 MalwareBazaar APKs the rules were built from | 163 / 200 = 81.5% |
+
+These figures were measured on engine 2.0.0. After two faults in it were fixed, engine 2.1.0 examined the three unseen sets again (29 Dec 2026) and gave the same verdict on all 300 files ([research/173](research/173_THE_REST_OF_THE_AUDIT.md)).
 
 Held-out set by tier: 4 — known harmful software: **2** · 3 — harmful behaviour demonstrated: **17** · 2 — built to evade inspection: **45** · 1 — nothing established: **31** · 0 — could not be examined: **5**.
 Blind set by tier: 4: **4** · 3: **23** · 2: **25** · 1: **45** · 0: **3**.
@@ -532,7 +557,7 @@ The false-positive bound depends on corpus size — the exact one-sided 95% uppe
 
 But F-Droid is a cleaner population than the field: its builds carry **89% fewer tracking libraries** than their Google Play equivalents (University of Oxford, 2025), and developers routinely ship a stripped FOSS variant there. The app that broke the old scorer was a *Play* build of Flipkart, whose merged manifest declares components under `com.facebook`, `in.juspay` and `org.npci.upi` — exactly the class F-Droid under-represents.
 
-So the supported claims are **"caught 64 of 100 unseen MalwareBazaar APKs"** and **"flagged none of 100 unseen F-Droid apps"**. They are *not* "detects 64% of Android malware" or "fires on fewer than 3% of Android apps" — MalwareBazaar is what researchers upload, and F-Droid is cleaner than the Play Store — and those stronger sentences are not made anywhere in this repository.
+So the supported claims are **"caught 64 of 100 unseen MalwareBazaar APKs"** and **"flagged none of the 89 unseen F-Droid apps it could examine"**. They are *not* "detects 64% of Android malware" or "fires on fewer than 3% of Android apps" — MalwareBazaar is what researchers upload, and F-Droid is cleaner than the Play Store — and those stronger sentences are not made anywhere in this repository.
 
 ### Compared with what is already on the phone — Google Play Protect
 
@@ -654,7 +679,7 @@ python scripts/fetch_malwarebazaar_corpus.py fetch --file-type apk --limit 200  
 ```
 
 Each sample's SHA-256 is verified after decryption, so a file that is not the one MalwareBazaar
-recorded is never examined. Expect a high miss rate — five behaviour rules against a broad sample
+recorded is never examined. Expect a high miss rate — twelve behaviour rules against a broad sample
 set — and do not filter the corpus to samples we already detect; the misses are the specification
 for the next rules.
 
@@ -757,6 +782,10 @@ sequenceDiagram
 
 The renderer reproduces **THE SCHEDULE** to the Act — Part A and Part B — and the custody register prints its signature column **empty**, because a signature this system never witnessed is not one it will print.
 
+**Names print in the script they were typed in.** Gujarati and Hindi print in Noto Sans, bundled, with the letters joined by HarfBuzz; until 29 Dec 2026 they printed as black squares. A character no bundled font has (another script, or an invisible character that reverses a file name) is written out as its code, for example `[U+202E]`, here, on screen and in the verifier. Copying joined letters out of the PDF can lose some of them; the printed page is right.
+
+**Nothing is ticked that nobody declared.** The device type and the relationship to the device are left blank on the form unless the officer states them. Before 29 Dec 2026 they defaulted to *computer*, *operated*; exhibits taken in earlier keep what was stored.
+
 **The document handed out is the one issued.** The PDF is rendered once, when a part is signed, into a temporary file that replaces the old one only when complete, and its SHA-256 is recorded. Every download serves that file; one that no longer matches its recorded digest is refused with HTTP 409 rather than served or quietly re-rendered. Until 31 Oct 2026 each download re-rendered it, so no two copies matched each other or the digest in a later case package, and a `<` in a file name stopped issue part-way, leaving a certificate row and a custody entry with no document. Issue and countersigning are now single transactions, and text from a file name, a form or a capture is printed as written rather than read as page markup.
 
 ---
@@ -824,10 +853,10 @@ graph LR
 ```mermaid
 graph TB
     subgraph FE["React 19 + Vite + MUI"]
-        UI["Dashboard · Findings · Evidence<br/>Import · Examine Sample · Approvals · Limits"]
+        UI["Dashboard · Findings · Evidence · Cases<br/>Import · Samples · Approvals · Limits"]
         D3["Deterministic D3 topology<br/><i>no force simulation</i>"]
     end
-    subgraph API["Django 6 + DRF · gunicorn ×3"]
+    subgraph API["Django 6 + DRF · gunicorn, 3 × 8 threads"]
         AUTH["accounts/<br/><i>JWT · roles · audit log</i>"]
         CAP["capture/<br/><i>parse · detect · monitor · APK<br/>second opinion · limits · updates</i>"]
         EV["evidence/<br/><i>seal · custody · §63<br/>signed packages · posture</i>"]
@@ -896,7 +925,7 @@ graph LR
             G["Relay: socat, 4 MB<br/><i>the only published port</i>"]
         end
         subgraph INNER["inner network: <b>internal: true</b><br/>no route off the host"]
-            A["NetForensiq<br/>gunicorn x3"]
+            A["NetForensiq<br/>gunicorn, 3 x 8 threads"]
             DV[("data volume<br/>database + keys")]
             EV[("evidence volume<br/>AES-256-GCM")]
         end
@@ -1030,14 +1059,14 @@ Only indicator feeds and three named engine files can be updated. **The baseline
 ## Tests
 
 ```bash
-docker exec netforensiq python manage.py test    # 949 backend tests
+docker exec netforensiq python manage.py test    # 1146 backend tests
 cd frontend && npx playwright test               # Playwright E2E
 cd verifier && npm test                          # offline verifier: known answers, a real browser, reproducible build
 ```
 
 <div align="center">
 
-**`Ran 949 tests — OK`**
+**`Ran 1146 tests — OK`**
 
 </div>
 
@@ -1093,12 +1122,17 @@ NetForensiq/
 │   └── evidence/
 │       ├── service.py       seal · custody · verify · §63 signing
 │       ├── certificate_pdf.py   renders THE SCHEDULE, Parts A & B
+│       ├── pdf_text.py      Gujarati and Hindi in the PDFs
+│       ├── access.py        who sees which case
+│       ├── log_guard.py     database triggers on the custody log
+│       ├── backup.py        backup, restore, reset
+│       ├── scratch.py       working copies, and clearing them after a crash
 │       ├── crypto.py        AES-256-GCM at rest
 │       ├── signing.py       Ed25519 signing and key fingerprints
 │       ├── case_package.py  the signed case package and its Python verifier
 │       ├── update_bundle.py signed update bundle format
 │       └── posture.py       statutory compliance posture
-├── frontend/src/pages/    Dashboard · Detections · Evidence · Import · Sample · Limits
+├── frontend/src/pages/    Dashboard · Detections · Evidence · Cases · Import · Sample · Limits
 ├── verifier/              the offline verifier: one HTML file, its sources, tests, build
 ├── validation/            tool validation report, generated from results.json
 ├── docs/screenshots/      the images in this README
@@ -1106,6 +1140,7 @@ NetForensiq/
 ├── research/              legal, technical and literature research
 │   └── sources/           external AI-generated research inputs, kept as received
 ├── Dockerfile · docker-compose.airgap.yml · RUN_OFFLINE.md
+├── tools/                 merge_baselines.py (re-measuring the APK table)
 └── scripts/               verification · offline bundle · air-gap transfer
                         · make_release.py · make_update_bundle.py · verify_airgap.sh
                         · build_validation_report.py · check_docs.py
@@ -1127,8 +1162,8 @@ This project was built for a hackathon and it is **not finished**. Stated plainl
 - **`ANOMALY_STATISTICAL` cites no threshold.** It is capped at MEDIUM and always ships the features that made a flow stand out.
 - **JA4+ variants (JA4S/JA4H/JA4T…) are not shipped** — FoxIO License 1.1 makes them non-commercial. Only core JA4 (BSD-3-Clause) is used.
 - **Internal hosts are scanned for only at 250 ports.** `RECON_PORT_SCAN` fires for an outside source at 25 distinct host-and-port pairs, the Snort 3 figure, but for a host inside the monitored network only at 250 (`scan_unique_ports_local`, Zeek's `local_scan_threshold`), so a machine probing a hundred ports of its neighbours raises nothing. That matters for lateral movement. The figure is in the rule's provenance; it is stated here because a review found it was not stated here ([research/170](research/170_MINOR_FIXES_FROM_REVIEW_AND_AUDIT.md)).
-- **Continuous integration is new, and its first run proved nothing.** Until 9 Nov 2026 nothing enforced the passing badge. The first run on GitHub that day failed, and its test step had run no tests at all: Django's test command, started from the repository root, discovers nothing and still exits 0. That and a `check_docs.py` that looked for a local virtualenv were fixed on 13 Nov, and the run that day passed with 911 tests. Browser tests are not part of it, and its dependency audit is informational, not blocking, because one PyJWT advisory (GHSA-gvp8-978c-rx2q) had no fixed release when it was added.
-- **Any approved account can read every case.** Exhibits, certificates and custody logs are not restricted to the officers assigned to a case, and any investigator can act on any case. Whether a unit wants that is a policy decision, so it is left open rather than chosen in code. A blind audit on 31 Oct 2026 raised it with fourteen other findings; what was fixed and what was not is in [research/168](research/168_BLIND_AUDIT.md).
+- **Continuous integration is new, and its first run proved nothing.** Until 9 Nov 2026 nothing enforced the passing badge. The first run on GitHub that day failed, and its test step had run no tests at all: Django's test command, started from the repository root, discovers nothing and still exits 0. That and a `check_docs.py` that looked for a local virtualenv were fixed on 13 Nov, and the run that day passed with 911 tests. Since 29 Dec 2026 the workflow also has the browser tests, the backend suite on PostgreSQL and the verifier's own tests; those jobs were rehearsed on this machine and have not yet run on GitHub. Its dependency audit is informational, not blocking, because one PyJWT advisory (GHSA-gvp8-978c-rx2q) had no fixed release when it was added.
+- **By default any approved account can read every case.** Whether a unit wants that is a policy decision, so it is a setting: `CASE_ACCESS=assigned` limits a case to its officers and administrators. In that mode an exhibit with the same file as one in another case is reported only as "an exhibit outside your cases". A blind audit on 31 Oct 2026 raised this with fourteen other findings; what was fixed and what was not is in [research/168](research/168_BLIND_AUDIT.md) and [research/173](research/173_THE_REST_OF_THE_AUDIT.md).
 - **A signed package proves integrity, not origin.** It verifies under any key that signed it; only comparing the fingerprint with one obtained another way shows it came from the laboratory. A hash chain shows the log is consistent, not that it was never rebuilt before signing. The package says neither the evidence is genuine nor the findings correct. There is no timestamping authority, so nothing external shows *when* a package was signed, and the certificate PDF does not yet print the key fingerprint ([research/162](research/162_CASE_PACKAGE_AND_VERIFIER.md)).
 - **No real signing key exists yet.** The repository ships the tooling, not a key: no release has been signed and no fingerprint is published, because choosing and publishing one is the author's act. Signing uses one key per publisher, with no threshold signing, no rotation and no revocation list; a stolen key, or a fast-forward by its holder, is not prevented, and removing a key from the trust file is the whole remedy ([research/164](research/164_SIGNED_UPDATES.md)).
 - **Reproducible builds are not claimed.** A release binds one archive to a version and to a source digest; two builds of the image differ. SBOMs are not compared against vulnerability databases ([research/165](research/165_SIGNED_RELEASES.md)).
@@ -1136,13 +1171,13 @@ This project was built for a hackathon and it is **not finished**. Stated plainl
 - **The verifier page was run in one browser engine** (Chromium). Firefox and WebKit are untested, and the Python side has been reviewed by no one but its author.
 - **The second opinion supports one tool, one major version.** MobSF 4.x (4.5.4) only; matching is by SHA-256 and nothing else; a report cannot be filed against a PCAP. Filed reports are listed by the API but not yet on the Evidence page, and no Playwright test covers the screen ([research/166](research/166_SECOND_OPINION.md)).
 - **The validation report is developer-supplied information.** It sets no acceptance criteria and has had no outside review. ISO/IEC 27037's text is paywalled and was not read; NIST SP 800-86 was.
-- **One end-to-end test does not pass on the isolated test server.** A colour-contrast check on the "Start watching" button fails there; the isolated server cannot capture, so that button is disabled. That is the likely cause, but the test was not re-run on a capturing server.
-- **The network rules are the weakest part of detection.** From the shipped rate table (22 ordinary captures, 8 attack captures): `C2_BEACON_KEEPALIVE` fired on 10 ordinary and 0 attack captures, `C2_BEACON_PERIODIC` on 4 and 0, `EXFIL_VOLUME_ASYMMETRY` on 8 and 1, and `ANOMALY_STATISTICAL` on all 22 by construction. Only `RECON_PORT_SCAN` (2 ordinary, 4 attack) fires more often on attacks than on ordinary traffic. Each finding prints these rates, which is honest, but a lead that fires on half of ordinary captures is not much of a lead. Measured on 91 captures (44 ordinary, 47 attacks, 31 Oct 2026), only `DNS_TUNNEL_LONG_LABEL` fires significantly more often on attacks; a beacon rule rebuilt from published methods did worse than the shipped one on held-out captures and was not shipped ([research/169](research/169_BEACON_RULE_REBUILD_REJECTED.md)).
+- **The network rules are the weakest part of detection.** Measured on 91 captures (44 ordinary, 47 attacks, 29 Dec 2026), only `DNS_TUNNEL_LONG_LABEL` fires significantly more often on attacks (1 and 7). `C2_BEACON_KEEPALIVE` fires on 14 and 9, `C2_BEACON_PERIODIC` on 8 and 10, `EXFIL_VOLUME_ASYMMETRY` on 13 and 14, `RECON_PORT_SCAN` on 3 and 4, and `ANOMALY_STATISTICAL` on 40 and 29. `ICMP_TUNNEL_OVERSIZED` has never caught a real tunnel; only constructed packets show that it works. Each finding prints these rates, which is honest, but a lead that fires on a third of ordinary captures is not much of a lead. A beacon rule rebuilt from published methods did worse than the shipped one on held-out captures and was not shipped ([research/169](research/169_BEACON_RULE_REBUILD_REJECTED.md)).
 - **The test data is not what a laboratory seizes.** F-Droid apps, MalwareBazaar uploads and 2013–2017 CTU captures are public and convenient; phones and captures from real cases will differ in ways not measured.
 - **Sign-in tokens are kept in `sessionStorage`**, readable by any script in the page. What protects them is a strict Content-Security-Policy on the interface (only the app's own scripts, no inline script, no eval, no request to another origin). Checked in Chromium on 30 Oct 2026 against the built app served by Django: eight screens, no violations, and an injected inline script and a cross-origin `fetch` both refused. The policy is only sent when Django serves the interface, not under the Vite development server. Moving tokens to `HttpOnly` cookies has not been done.
 - **The rate limits were not what the documents said, until 30 Oct 2026.** From 21 Aug every default was 10,000/hour, set for demonstrations, while `.env.example` and PROGRESS.md said sign-in was limited to eight an hour. The documented values are the defaults again, and a test now compares the code, `docker-compose.yml` and `.env.example`. A blind audit on 31 Oct 2026 then got fifteen wrong passwords past the eight-an-hour limit by changing `X-Forwarded-For` on each try, because the server believed that header. It no longer does unless told a proxy is in front (`TRUSTED_PROXY_COUNT`), and attempts at one account are also limited to ten an hour from any number of addresses. That second limit lets someone who knows a username lock that account out for an hour. The unused `account_locked_until` field was removed.
 - **One licence question is open.** Under `docker-compose.yml` (PostgreSQL), `psycopg2` (LGPL-3.0-or-later, with an OpenSSL exception) is loaded in the same process as scapy (GPL-2.0-only). Whether an image containing both may be redistributed as one program has not been settled; nothing here is legal advice. The air-gapped compose file uses SQLite and never loads `psycopg2`.
-- **Nobody but the author has reviewed this.** No laboratory, lawyer or forensic science laboratory has checked the code, the validation or the Section 63 certificate. One outside review of the repository (Oct 2026) raised the points above; its findings and what was done are in [research/167](research/167_EXTERNAL_REVIEW.md). A blind audit on 31 Oct 2026 was made by a separate AI agent given only the public repository; it found real faults ([research/168](research/168_BLIND_AUDIT.md)) but it is not a human review either. Nor are the two that followed, also by AI: a second review of the public repository on 1 Nov and a field audit on 9 Nov. Their configuration and dependency findings were fixed ([research/170](research/170_MINOR_FIXES_FROM_REVIEW_AND_AUDIT.md)), and so were the field audit's two that destroyed or falsely branded evidence, a reused exhibit number and a silently replaced key ([research/171](research/171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md)). Its other findings, such as certificate boxes ticked from fixed defaults and dismissed findings still printed in reports, are open. A further AI audit on 28 Dec 2026 reported 65 faults. The seven that made altered evidence look intact, or put exhibits or keys at risk, and were chosen to be fixed first are fixed ([research/172](research/172_INTACT_WHEN_IT_WAS_NOT.md)); the other 58 are open, including wrong ports or directions named in some network findings and captures cut short being analysed as if whole.
+- **Nobody but the author has reviewed this.** No laboratory, lawyer or forensic science laboratory has checked the code, the validation or the Section 63 certificate. One outside review of the repository (Oct 2026) raised the points above; its findings and what was done are in [research/167](research/167_EXTERNAL_REVIEW.md). A blind audit on 31 Oct 2026 was made by a separate AI agent given only the public repository; it found real faults ([research/168](research/168_BLIND_AUDIT.md)) but it is not a human review either. Nor are the two that followed, also by AI: a second review of the public repository on 1 Nov and a field audit on 9 Nov. Their configuration and dependency findings were fixed ([research/170](research/170_MINOR_FIXES_FROM_REVIEW_AND_AUDIT.md)), and so were the field audit's two that destroyed or falsely branded evidence, a reused exhibit number and a silently replaced key ([research/171](research/171_LOST_KEYS_AND_REUSED_EXHIBIT_NUMBERS.md)). A further AI audit on 28 Dec 2026 reported 65 faults. The seven that made altered evidence look intact, or put exhibits or keys at risk, were fixed first ([research/172](research/172_INTACT_WHEN_IT_WAS_NOT.md)); the other 58, and most of what the field audit left open, were fixed the next day ([research/173](research/173_THE_REST_OF_THE_AUDIT.md), which also lists what was not done). The author's tests check those fixes; nobody else has.
+- **Reported and not done.** A certificate's Part A filled in for somebody outside, such as an internet provider's nodal officer, is stamped with the time the officer here entered it, not the time that person signed (F-07). There is no retention or disposal schedule (F-19). A file that is neither a capture nor an Android package, or a capture over 512 MB, can be sealed only from the command line, and every check of a large exhibit decrypts the whole of it (F-23). A draft certificate cannot be withdrawn (F-24). An uploaded APK is parsed in a separate process with memory and time limits, not in the network-less container used for the corpus. The state of the computer's clock is printed as it was when a document was made, not as it was at each entry.
 - **CERT-In's 6-hour rule is a reporting deadline, not a detection mandate**, and is deliberately *not* cited as justification for real-time alerting.
 
 ---
