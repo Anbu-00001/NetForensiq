@@ -78,9 +78,14 @@ ENV PYTHONUNBUFFERED=1 \
 # libpcap is scapy's dependency for live capture. Reading a .pcap file is pure
 # Python and needs none of this, but a container that can only read files
 # cannot do half of what the platform does.
+#
+# postgresql-client gives backup_lab and restore_lab pg_dump and pg_restore. It has
+# to be at least as new as the server: Debian 13, under this image, carries 17, and
+# docker-compose.yml runs postgres:17.
 RUN apt-get update && apt-get install --no-install-recommends -y \
         libpcap0.8 \
         tini \
+        postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -193,7 +198,7 @@ EXPOSE 8000
 ENTRYPOINT ["/usr/bin/tini", "--"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/engine/', timeout=4).status==200 else 1)"
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=4).status==200 else 1)"
 
 # --timeout is the ceiling on one synchronous request, and browser-uploaded
 # PCAP import is the longest one there is: the file is hashed, sealed, parsed
@@ -208,8 +213,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # machine that happened to be measured is a timeout that fails on a slower one.
 # Imports beyond the upload cap are routed to `manage.py import_pcap`, which
 # has no timeout at all.
+#
+# Threads, because a sync worker serves one connection at a time: three clients
+# that connect and send nothing, or three people examining APKs, stopped the
+# whole application (audit of 28 Dec 2026, bug 23).
 CMD ["gunicorn", "netforensiq_backend.wsgi:application", \
      "--bind", "0.0.0.0:8000", \
      "--workers", "3", \
+     "--worker-class", "gthread", \
+     "--threads", "8", \
      "--timeout", "1800", \
      "--access-logfile", "-"]

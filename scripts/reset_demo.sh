@@ -31,7 +31,7 @@ printf "\n\033[1;32m[3/3] DEMO ENVIRONMENT READY! Zero throttle bottlenecks, fre
 printf "\033[1;33m------------------------------------------------------------------------\033[0m\n"
 printf "\033[1;33m  LIVE DEMO CREDENTIAL CHEATSHEET (Password for all: Netforensiq@2026) \033[0m\n"
 printf "\033[1;33m------------------------------------------------------------------------\033[0m\n"
-printf "  1. Investigator (IO) : Username: \033[1mio1\033[0m  OR  \033[1minvestigator\033[0m\n"
+printf "  1. Investigator (IO) : Username: \033[1minvestigator\033[0m\n"
 printf "  2. Expert (Forensic) : Username: \033[1mexpert\033[0m\n"
 printf "  3. Commander (Admin) : Username: \033[1mcommander\033[0m\n"
 printf "  4. Viewer (Auditor)  : Username: \033[1mviewer\033[0m\n"

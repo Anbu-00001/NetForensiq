@@ -57,6 +57,7 @@ services:
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-127.0.0.1,localhost}
       SQLITE_NAME: /app/data/netforensiq.sqlite3
       MEDIA_ROOT: /app/evidence_store
+      CASE_ACCESS: ${CASE_ACCESS:-open}
     volumes:
       # BOTH of these. The database and the evidence key default to /app/data;
       # without a volume there, stopping the container deletes the custody
@@ -68,10 +69,10 @@ services:
     # `application`, and gunicorn starts on its defaults (127.0.0.1, one worker,
     # 30 s timeout) with no error — which is how this file first shipped. A test
     # reads the parsed command back and checks each flag.
-    command: ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn netforensiq_backend.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 1800 --access-logfile -"]
+    command: ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn netforensiq_backend.wsgi:application --bind 0.0.0.0:8000 --workers 3 --worker-class gthread --threads 8 --timeout 1800 --access-logfile -"]
     healthcheck:
       test: ["CMD", "python", "-c",
-             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/engine/', timeout=4).status==200 else 1)"]
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=4).status==200 else 1)"]
       interval: 15s
       timeout: 5s
       start_period: 60s

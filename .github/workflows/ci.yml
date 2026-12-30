@@ -46,6 +46,68 @@ jobs:
       - run: python scripts/check_docs.py
       - run: python scripts/check_publish_safety.py
 
+  # docker-compose.yml runs PostgreSQL and every other job runs SQLite, which
+  # enforces neither column lengths nor the ban on NUL characters. One odd packet
+  # made a capture unanalysable on PostgreSQL only (research/173).
+  backend-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ci -d ci" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - run: pip install -r backend/requirements.txt && pip install --no-deps -r backend/requirements-nodeps.txt
+      - run: python manage.py test --parallel 1
+        working-directory: backend
+        env:
+          DB_NAME: ci
+          DB_USER: ci
+          DB_PASSWORD: ci
+          DB_HOST: 127.0.0.1
+
+  # The interface against the real API, with generated traffic (the reference
+  # captures are not in git). Four of the audit's bugs were in what the pages say
+  # when the server refuses or does not answer, where nothing was looking.
+  browser:
+    runs-on: ubuntu-latest
+    env:
+      SECRET_KEY: ci-only-ci-only-ci-only-ci-only-ci-only-ci-only-ci-only
+      DEBUG: 'True'
+      CORS_EXTRA_ORIGINS: http://127.0.0.1:5199,http://localhost:5199
+      USER_THROTTLE_RATE: 100000/hour
+      ANON_THROTTLE_RATE: 100000/hour
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: pip install -r backend/requirements.txt && pip install --no-deps -r backend/requirements-nodeps.txt
+      - run: python manage.py migrate --noinput && python manage.py seed_demo
+        working-directory: backend
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: |
+          (cd ../backend && exec python -m gunicorn netforensiq_backend.wsgi:application \
+            --bind 127.0.0.1:8011 --workers 2 --worker-class gthread --threads 4 --timeout 600) &
+          for _ in $(seq 30); do curl -fs http://127.0.0.1:8011/api/health/ && break; sleep 1; done
+          npx playwright test --workers=2
+        working-directory: frontend
+
   verifier:
     runs-on: ubuntu-latest
     steps:
@@ -55,9 +117,14 @@ jobs:
           node-version: '22'
       - run: npm ci
         working-directory: verifier
-      # The browser test needs a browser runtime and is left to a developer
-      # machine; the known answers and the reproducible build run here.
-      - run: node --test test/core.test.mjs test/reproducible.test.mjs
+      # The page is tested in a browser, with the frontend's copy of Playwright. A
+      # run that skipped those tests is a failure here.
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: |
+          npm test > "$RUNNER_TEMP/verifier.txt" 2>&1 || { cat "$RUNNER_TEMP/verifier.txt"; exit 1; }
+          cat "$RUNNER_TEMP/verifier.txt"
+          ! grep -q 'browser tests skipped' "$RUNNER_TEMP/verifier.txt"
         working-directory: verifier
 
   # The bundle could not be built from 2 Oct to 28 Dec 2026 and nobody noticed,

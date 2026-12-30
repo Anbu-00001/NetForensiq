@@ -118,6 +118,34 @@ class WazuhDecoderTests(TestCase):
 
 
 class WazuhRulesetTests(TestCase):
+    def test_the_file_is_what_the_generator_writes(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('build_rules', WAZUH / 'build_rules.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(RULES.read_text(), module.build())
+
+    def test_the_level_follows_the_severity_whatever_the_detection(self):
+        """Wazuh reports the deepest rule that matches, so follow the parents."""
+        levels = {'low': '3', 'medium': '7', 'high': '10', 'critical': '12'}
+        by_id = {rule.get('id'): rule for rule in self._rules()}
+        for rule in self._rules():
+            field = rule.find('field')
+            if field is None or field.get('name') != 'nf_rule':
+                continue
+            parent = by_id[rule.find('if_sid').text]
+            severity = parent.find('field').text.strip('^$')
+            self.assertEqual(rule.get('level'), levels[severity])
+            self.assertEqual(parent.get('level'), levels[severity])
+
+    def test_the_sample_events_the_readme_points_to_are_in_the_repository(self):
+        import subprocess
+        ignored = subprocess.run(
+            ['git', 'check-ignore', 'integrations/wazuh/sample-events.log'],
+            cwd=WAZUH.parents[1], capture_output=True, text=True)
+        self.assertTrue((WAZUH / 'sample-events.log').exists())
+        self.assertEqual(ignored.stdout.strip(), '')
+
     @staticmethod
     def _rules():
         root = _parse(RULES)

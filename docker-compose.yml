@@ -38,6 +38,9 @@ services:
       - "5432"
 
   app:
+    # Named, so that an image carried across a gap and loaded from a file is the
+    # one that starts. Without it Compose built a new one, which needs a network.
+    image: ${NF_IMAGE:-netforensiq:latest}
     build:
       context: .
       dockerfile: Dockerfile
@@ -68,6 +71,8 @@ services:
       PUBLIC_VERIFY_THROTTLE_RATE: ${PUBLIC_VERIFY_THROTTLE_RATE:-60/hour}
       UPLOAD_THROTTLE_RATE: ${UPLOAD_THROTTLE_RATE:-20/hour}
       ENGINE_THROTTLE_RATE: ${ENGINE_THROTTLE_RATE:-600/hour}
+      TOKEN_REFRESH_THROTTLE_RATE: ${TOKEN_REFRESH_THROTTLE_RATE:-600/hour}
+      CASE_ACCESS: ${CASE_ACCESS:-open}
     volumes:
       # Sealed exhibits and rendered certificates. Named rather than bind-mounted
       # so ownership matches the non-root user in the image.
@@ -83,7 +88,7 @@ services:
       # Bound to loopback, not 0.0.0.0. A forensic tool that appears on the
       # station LAN the moment it starts is not a decision anyone made.
       - "127.0.0.1:8000:8000"
-    command: sh -c "python manage.py migrate --noinput && gunicorn netforensiq_backend.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 1800 --access-logfile -"
+    command: sh -c "python manage.py migrate --noinput && gunicorn netforensiq_backend.wsgi:application --bind 0.0.0.0:8000 --workers 3 --worker-class gthread --threads 8 --timeout 1800 --access-logfile -"
 
 volumes:
   db_data:

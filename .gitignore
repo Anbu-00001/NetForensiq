@@ -84,6 +84,8 @@ frontend/dist-ssr/
 # Logs
 logs/
 *.log
+# Not a log: the lines integrations/wazuh/README.md tells you to test with.
+!integrations/wazuh/sample-events.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
