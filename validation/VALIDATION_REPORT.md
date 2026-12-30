@@ -1,6 +1,6 @@
 # NetForensiq 1.0.0 — tool validation report
 
-Generated 2026-10-02 from `validation/results.json` by
+Generated 2026-12-29 from `validation/results.json` by
 `scripts/build_validation_report.py`. Every figure below is read from that file, which
 `scripts/extract_validation_data.py` derived from run logs and corpus manifests; none is typed
 into this document. Per-sample verdicts are in `validation/apk_samples.csv`.
@@ -28,7 +28,7 @@ itself should be detailed" (s.7.6.4). It does not claim compliance with the guid
 | Platform version | 1.0.0 |
 | APK examination engine | 2.0.0 |
 | Shipped APK baseline table | `backend/apk_engine/data/baselines.json`, SHA-256 `36e6bb24641a93d5ebae0fc5593ccfa426788ebee0765cfa43ce904c7878ec56` |
-| Network rule-rate table | `backend/capture/data/rule_base_rates.json`, SHA-256 `9b2777bd3b92ae79acd7ed015db04577b3176a4b13d3afce812608b68123099b` |
+| Network rule-rate table | `backend/capture/data/rule_base_rates.json`, SHA-256 `a3e7090de25deaf86b3852bb906de80280a64741a4329d86f42a7894d7fdbfaf` |
 
 **Results are valid for this configuration only.** A change to the engine, the baseline table or
 a rule is a change to the method, and the figures below must be re-measured before they are
@@ -112,6 +112,8 @@ tier (**38.0% missed**) and 8 could not be examined.
 
 **Engine image check.** Where a corpus was examined by both the v5 and the shipped v6 image (heldout and fresh-benign), 200 of 200 per-sample verdicts were identical. The v6 image adds a native-code survey that no rule uses, so by construction it cannot raise a tier; this is the measured confirmation.
 
+**Engine 2.1.0.** The rows above are from engine 2.0.0. After two faults were fixed (research/173) the same three sets were examined again on 29 Dec 2026: 116 / 200 unseen malicious samples reached a tier and 0 of 89 examined legitimate apps did. 300 of 300 per-sample verdicts were the same. Nothing was tuned on these sets, but they are no longer unseen.
+
 **Failures, highlighted (s.7.6.4).** The engine does not meet an expectation of detecting most
 unseen malware, still less the 80% target. The blind set scored below the held-out set
 (52 against 64). Almost all of the difference is
@@ -142,66 +144,72 @@ could plausibly be given zero in 89: ≤ 3.3%. The population is F-Droid
 Each rule was run over 22 captures of ordinary traffic and 8 of attacks.
 The rates are published with every finding in the interface and the investigation report.
 
-| Rule | Ordinary-traffic captures it fired on | 95% upper bound on that rate | Attack captures it fired on | Reading |
-|---|---:|---:|---:|---|
-| `ANOMALY_STATISTICAL` | 22 / 22 | 100% | 4 / 8 | a lead, not a finding; fires on every capture by construction |
-| `C2_BEACON_KEEPALIVE` | 10 / 22 | 65% | 0 / 8 | never seen on an attack; shown at LOW |
-| `C2_BEACON_PERIODIC` | 4 / 22 | 37% | 0 / 8 | never seen on an attack; shown at LOW |
-| `COVERT_CHANNEL_UNKNOWN_PORT` | 6 / 22 | 47% | 3 / 8 | fires on ordinary traffic; a reason to look, not a conclusion |
-| `DNS_TUNNEL_LONG_LABEL` | 1 / 22 | 20% | 2 / 8 | fires on ordinary traffic; a reason to look, not a conclusion |
-| `DNS_TUNNEL_SUBDOMAIN_VOLUME` | 2 / 22 | 26% | 1 / 8 | fires on ordinary traffic; a reason to look, not a conclusion |
-| `EXFIL_VOLUME_ASYMMETRY` | 8 / 22 | 56% | 1 / 8 | fires on ordinary traffic; a reason to look, not a conclusion |
-| `HOST_CORROBORATED` | 0 / 22 | 13% | 0 / 8 | untested: needs rules that fire on no ordinary capture to vote |
-| `ICMP_TUNNEL_OVERSIZED` | 2 / 22 | 26% | 1 / 8 | fires on ordinary traffic; a reason to look, not a conclusion |
-| `IOC_FEED_MATCH` | 0 / 22 | 13% | 0 / 8 | untested: silent without an imported feed |
-| `RECON_PORT_SCAN` | 2 / 22 | 26% | 4 / 8 | fires on ordinary traffic; a reason to look, not a conclusion |
+| Rule | Ordinary-traffic captures it fired on | 95% upper bound on that rate | Attack captures it fired on | With later captures: ordinary (of 44), attack (of 47) | Reading |
+|---|---:|---:|---:|---:|---|
+| `ANOMALY_STATISTICAL` | 21 / 22 | 100% | 4 / 8 | 40, 29 | a lead, not a finding; fires on nearly every capture by design |
+| `C2_BEACON_KEEPALIVE` | 10 / 22 | 65% | 0 / 8 | 14, 9 | fires on ordinary traffic and on none of these attacks; shown at LOW |
+| `C2_BEACON_PERIODIC` | 5 / 22 | 42% | 0 / 8 | 8, 10 | fires on ordinary traffic and on none of these attacks; shown at LOW |
+| `COVERT_CHANNEL_UNKNOWN_PORT` | 6 / 22 | 47% | 3 / 8 | 11, 15 | fires on ordinary traffic; a reason to look, not a conclusion |
+| `DNS_TUNNEL_LONG_LABEL` | 1 / 22 | 20% | 2 / 8 | 1, 7 | fires on ordinary traffic; a reason to look, not a conclusion |
+| `DNS_TUNNEL_SUBDOMAIN_VOLUME` | 2 / 22 | 26% | 1 / 8 | 2, 6 | fires on ordinary traffic; a reason to look, not a conclusion |
+| `EXFIL_VOLUME_ASYMMETRY` | 7 / 22 | 52% | 0 / 8 | 13, 14 | fires on ordinary traffic and on none of these attacks; shown at LOW |
+| `HOST_CORROBORATED` | 0 / 22 | 13% | 0 / 8 | 0, 0 | untested: needs rules that fire on no ordinary capture to vote |
+| `ICMP_TUNNEL_OVERSIZED` | 0 / 22 | 13% | 0 / 8 | 0, 0 | untested: fired on no capture at all |
+| `IOC_FEED_MATCH` | 0 / 22 | 13% | 0 / 8 | 0, 0 | untested: silent without an imported feed |
+| `RECON_PORT_SCAN` | 0 / 22 | 13% | 4 / 8 | 3, 4 | fires on ordinary traffic; a reason to look, not a conclusion |
 
 **Read these carefully.**
 
 * "Fired on an attack capture" is not "caught the attack". `DNS_TUNNEL_LONG_LABEL`'s firing in the
   wrccdc exercise is a CDN name (`rackcdn.com`) in a capture that happens to be an attack.
 * 8 attack captures is thin, and the attack corpus contains no connection-per-callback beacon, so
-  `C2_BEACON_PERIODIC` is *untested* on attacks, not shown to fail. Both beacon rules are shown at
-  LOW because neither has been seen to fire on one.
+  `C2_BEACON_PERIODIC` is *untested* on these attacks, not shown to fail. The later captures do
+  contain such beacons, and there both beacon rules fire about as often on ordinary traffic as on
+  attacks. They and `EXFIL_VOLUME_ASYMMETRY` are shown at LOW.
+* The later captures can only restrict a rule. `RECON_PORT_SCAN` was silent on the first
+  22 ordinary captures and fired on
+  3 of the larger set, so it
+  may not count towards the CRITICAL finding.
 * With 22 ordinary captures, a rule that fired on none still has a one-sided 95% upper bound
   of 12.7% on its true rate.
-* These runs used the working tree of 19–20 Sep 2026 before it was committed; no image or commit
-  identifier was recorded for them. They should be repeated on a tagged build.
+* These runs used the working tree of 29 Dec 2026, commit 279ad38 with the changes of research/173, measured before they were committed. They should be repeated on a tagged build.
+* The held-out captures were first measured on 20 Sep 2026 (research/158) and read again for this
+  table, so they are no longer unseen.
 
 Per-capture results:
 
 | Capture | Role | Flows | Findings | Rules fired (findings) |
 |---|---|---:|---:|---|
-| `CTU-Normal-13__2017-07-03_capture-win2.pcap` | benign · design | 61 | 2 | ANOMALY_STATISTICAL (2) |
+| `CTU-Normal-13__2017-07-03_capture-win2.pcap` | benign · design | 48 | 0 | none |
 | `CTU-Normal-14__2017-07-23_capture-winFull.pcap` | benign · design | 5,578 | 54 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), COVERT_CHANNEL_UNKNOWN_PORT (2), EXFIL_VOLUME_ASYMMETRY (1) |
-| `CTU-Normal-18__2017-09-05_capture-win4.pcap` | benign · design | 38,147 | 54 | ANOMALY_STATISTICAL (50), EXFIL_VOLUME_ASYMMETRY (4) |
-| `CTU-Normal-20__2017-04-30_win-normal.pcap` | benign · design | 18,830 | 57 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (2), C2_BEACON_PERIODIC (1), COVERT_CHANNEL_UNKNOWN_PORT (4) |
-| `CTU-Normal-21__2017-05-02_kali-normal.pcap` | benign · design | 10,677 | 79 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (28), EXFIL_VOLUME_ASYMMETRY (1) |
-| `CTU-Normal-23__2017-04-18_win-normal.pcap` | benign · design | 16,253 | 51 | ANOMALY_STATISTICAL (50), C2_BEACON_PERIODIC (1) |
-| `CTU-Normal-24__2017-04-19_win-normal.pcap` | benign · design | 7,188 | 52 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), C2_BEACON_PERIODIC (1) |
+| `CTU-Normal-18__2017-09-05_capture-win4.pcap` | benign · design | 37,897 | 54 | ANOMALY_STATISTICAL (50), EXFIL_VOLUME_ASYMMETRY (4) |
+| `CTU-Normal-20__2017-04-30_win-normal.pcap` | benign · design | 18,782 | 57 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (2), C2_BEACON_PERIODIC (1), COVERT_CHANNEL_UNKNOWN_PORT (4) |
+| `CTU-Normal-21__2017-05-02_kali-normal.pcap` | benign · design | 10,534 | 77 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (27) |
+| `CTU-Normal-23__2017-04-18_win-normal.pcap` | benign · design | 16,230 | 51 | ANOMALY_STATISTICAL (50), C2_BEACON_PERIODIC (1) |
+| `CTU-Normal-24__2017-04-19_win-normal.pcap` | benign · design | 7,174 | 52 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), C2_BEACON_PERIODIC (1) |
 | `CTU-Normal-26__2017-04-28_normal.pcap` | benign · design | 15,049 | 54 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (3), DNS_TUNNEL_SUBDOMAIN_VOLUME (1) |
-| `CTU-Normal-28__2017-05-01_normal.pcap` | benign · design | 11,967 | 51 | ANOMALY_STATISTICAL (50), RECON_PORT_SCAN (1) |
-| `CTU-Normal-33__capture-new-Windows-7-Full.pcap` | benign · design | 4,609 | 56 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), COVERT_CHANNEL_UNKNOWN_PORT (1), EXFIL_VOLUME_ASYMMETRY (2), ICMP_TUNNEL_OVERSIZED (2) |
+| `CTU-Normal-28__2017-05-01_normal.pcap` | benign · design | 11,141 | 50 | ANOMALY_STATISTICAL (50) |
+| `CTU-Normal-33__capture-new-Windows-7-Full.pcap` | benign · design | 4,528 | 54 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), COVERT_CHANNEL_UNKNOWN_PORT (1), EXFIL_VOLUME_ASYMMETRY (2) |
 | `CTU-Normal-4-only-DNS__2015-03-24_capture1-only-dns.pcap` | benign · design | 1,787 | 36 | ANOMALY_STATISTICAL (36) |
 | `CTU-Normal-6-filtered__2013-10-21_capture-1-only-dns.pcap` | benign · design | 853 | 19 | ANOMALY_STATISTICAL (18), DNS_TUNNEL_LONG_LABEL (1) |
-| `CTU-Normal-7__2013-12-17_capture1.pcap` | benign · design | 2,882 | 66 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), C2_BEACON_PERIODIC (1), COVERT_CHANNEL_UNKNOWN_PORT (5), EXFIL_VOLUME_ASYMMETRY (4), ICMP_TUNNEL_OVERSIZED (5) |
-| `CTU-Normal-8-1__2016-09-13_win16.pcap` | benign · design | 522 | 11 | ANOMALY_STATISTICAL (11) |
-| `CTU-Normal-8-2__2016-09-13_win16.pcap` | benign · design | 186 | 4 | ANOMALY_STATISTICAL (4) |
+| `CTU-Normal-7__2013-12-17_capture1.pcap` | benign · design | 2,788 | 60 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), C2_BEACON_PERIODIC (2), COVERT_CHANNEL_UNKNOWN_PORT (5), EXFIL_VOLUME_ASYMMETRY (2) |
+| `CTU-Normal-8-1__2016-09-13_win16.pcap` | benign · design | 519 | 11 | ANOMALY_STATISTICAL (11) |
+| `CTU-Normal-8-2__2016-09-13_win16.pcap` | benign · design | 178 | 4 | ANOMALY_STATISTICAL (4) |
 | `CTU-Normal-9__2016-09-13_win16.pcap` | benign · design | 150 | 3 | ANOMALY_STATISTICAL (3) |
-| `CTU-Normal-25__2017-04-25_win-normal.pcap` | benign · held-out | 7,297 | 50 | ANOMALY_STATISTICAL (50) |
-| `CTU-Normal-27__2017_04_30-normal.pcap` | benign · held-out | 35,331 | 51 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1) |
-| `CTU-Normal-29__2017-05-01_normal.pcap` | benign · held-out | 30,168 | 52 | ANOMALY_STATISTICAL (50), COVERT_CHANNEL_UNKNOWN_PORT (1), EXFIL_VOLUME_ASYMMETRY (1) |
-| `CTU-Normal-30__2017-05-01_normal.pcap` | benign · held-out | 48,031 | 50 | ANOMALY_STATISTICAL (50) |
-| `CTU-Normal-31__2017-05-01_normal.pcap` | benign · held-out | 53,806 | 59 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), COVERT_CHANNEL_UNKNOWN_PORT (7), EXFIL_VOLUME_ASYMMETRY (1) |
-| `CTU-Normal-32__2017-05-02_normal.pcap` | benign · held-out | 73,235 | 56 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), DNS_TUNNEL_SUBDOMAIN_VOLUME (1), EXFIL_VOLUME_ASYMMETRY (3), RECON_PORT_SCAN (1) |
+| `CTU-Normal-25__2017-04-25_win-normal.pcap` | benign · held-out | 7,294 | 50 | ANOMALY_STATISTICAL (50) |
+| `CTU-Normal-27__2017_04_30-normal.pcap` | benign · held-out | 35,197 | 52 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), C2_BEACON_PERIODIC (1) |
+| `CTU-Normal-29__2017-05-01_normal.pcap` | benign · held-out | 30,156 | 52 | ANOMALY_STATISTICAL (50), COVERT_CHANNEL_UNKNOWN_PORT (1), EXFIL_VOLUME_ASYMMETRY (1) |
+| `CTU-Normal-30__2017-05-01_normal.pcap` | benign · held-out | 47,972 | 50 | ANOMALY_STATISTICAL (50) |
+| `CTU-Normal-31__2017-05-01_normal.pcap` | benign · held-out | 53,504 | 59 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), COVERT_CHANNEL_UNKNOWN_PORT (7), EXFIL_VOLUME_ASYMMETRY (1) |
+| `CTU-Normal-32__2017-05-02_normal.pcap` | benign · held-out | 70,994 | 55 | ANOMALY_STATISTICAL (50), C2_BEACON_KEEPALIVE (1), DNS_TUNNEL_SUBDOMAIN_VOLUME (1), EXFIL_VOLUME_ASYMMETRY (3) |
 | `2024-03-14-AsyncRAT-and-XWorm-infection-traffic.pcap` | malicious · attack | 36 | 5 | COVERT_CHANNEL_UNKNOWN_PORT (5) |
-| `2024-12-18-one-week-of-server-scans-and-probes-and-web-traffic.pcap` | malicious · attack | 166,093 | 357 | ANOMALY_STATISTICAL (50), RECON_PORT_SCAN (307) |
+| `2024-12-18-one-week-of-server-scans-and-probes-and-web-traffic.pcap` | malicious · attack | 164,170 | 357 | ANOMALY_STATISTICAL (50), RECON_PORT_SCAN (307) |
 | `2025-12-01-thru-12-03-in-the-wild-scans.pcap` | malicious · attack | 5 | 0 | none |
-| `2025-12-17-testing-the-Mirai-botnet-URL-on-a-VM.pcap` | malicious · attack | 107,035 | 53 | ANOMALY_STATISTICAL (50), COVERT_CHANNEL_UNKNOWN_PORT (1), ICMP_TUNNEL_OVERSIZED (1), RECON_PORT_SCAN (1) |
-| `2026-08-07-seven-days-of-scans-and-probes-and-web-traffic-hitting-my-web-server.pcap` | malicious · attack | 223,120 | 663 | ANOMALY_STATISTICAL (50), RECON_PORT_SCAN (613) |
+| `2025-12-17-testing-the-Mirai-botnet-URL-on-a-VM.pcap` | malicious · attack | 106,923 | 52 | ANOMALY_STATISTICAL (50), COVERT_CHANNEL_UNKNOWN_PORT (1), RECON_PORT_SCAN (1) |
+| `2026-08-07-seven-days-of-scans-and-probes-and-web-traffic-hitting-my-web-server.pcap` | malicious · attack | 218,553 | 663 | ANOMALY_STATISTICAL (50), RECON_PORT_SCAN (613) |
 | `2026-09-08-XWorm-post-infection-traffic.pcap` | malicious · attack | 1 | 1 | COVERT_CHANNEL_UNKNOWN_PORT (1) |
 | `dns-tunnel-iodine.pcap` | malicious · attack | 1 | 2 | DNS_TUNNEL_LONG_LABEL (1), DNS_TUNNEL_SUBDOMAIN_VOLUME (1) |
-| `wrccdc-2018-cyber-defence-exercise.pcap` | malicious · attack | 117,498 | 57 | ANOMALY_STATISTICAL (50), DNS_TUNNEL_LONG_LABEL (1), EXFIL_VOLUME_ASYMMETRY (3), RECON_PORT_SCAN (3) |
+| `wrccdc-2018-cyber-defence-exercise.pcap` | malicious · attack | 58,788 | 54 | ANOMALY_STATISTICAL (50), DNS_TUNNEL_LONG_LABEL (1), RECON_PORT_SCAN (3) |
 
 ## 7. Results — hashing, sealing and custody (R5, R6)
 

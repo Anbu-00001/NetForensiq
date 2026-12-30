@@ -94,24 +94,32 @@ def clopper_pearson(k, n, alpha=0.05):
 
 def network_rule_table(net):
     table = net['rule_table']['rules']
+    wider = net['rule_table'].get('wider', {})
     lines = ['| Rule | Ordinary-traffic captures it fired on | 95% upper bound on that rate '
-             '| Attack captures it fired on | Reading |', '|---|---:|---:|---:|---|']
+             '| Attack captures it fired on '
+             f"| With later captures: ordinary (of {wider['benign_captures']}), "
+             f"attack (of {wider['malicious_captures']}) | Reading |",
+             '|---|---:|---:|---:|---:|---|']
     readings = {
         'IOC_FEED_MATCH': 'untested: silent without an imported feed',
         'HOST_CORROBORATED': 'untested: needs rules that fire on no ordinary capture to vote',
-        'ANOMALY_STATISTICAL': 'a lead, not a finding; fires on every capture by construction',
+        'ANOMALY_STATISTICAL': 'a lead, not a finding; fires on nearly every capture by design',
     }
     for rule, v in sorted(table.items()):
+        more = wider.get('rules', {}).get(rule)
         bf, bn, mf, mn = v['benign_fired'], v['benign_captures'], v['malicious_fired'], v['malicious_captures']
         if rule in readings:
             reading = readings[rule]
         elif bf and not mf:
-            reading = 'never seen on an attack; shown at LOW'
-        elif bf:
+            reading = 'fires on ordinary traffic and on none of these attacks; shown at LOW'
+        elif not more['malicious_fired'] and not more['benign_fired']:
+            reading = 'untested: fired on no capture at all'
+        elif bf or more['benign_fired']:
             reading = 'fires on ordinary traffic; a reason to look, not a conclusion'
         else:
             reading = 'not seen on ordinary traffic'
-        lines.append(f'| `{rule}` | {bf} / {bn} | {pct(v["benign_upper95"], 0)} | {mf} / {mn} | {reading} |')
+        lines.append(f'| `{rule}` | {bf} / {bn} | {pct(v["benign_upper95"], 0)} | {mf} / {mn} '
+                     f"| {more['benign_fired']}, {more['malicious_fired']} | {reading} |")
     return '\n'.join(lines)
 
 
@@ -159,6 +167,20 @@ def build(results):
             + ('' if not differing else f" and {differing} differed")
             + ". The v6 image adds a native-code survey that no rule uses, so by construction it "
             "cannot raise a tier; this is the measured confirmation.\n\n")
+
+    # The figures come from engine 2.0.0; how far they hold for the one that ships.
+    again = results.get('engine_2_1_comparison', [])
+    if again:
+        total, differing = (sum(c[k] for c in again) for k in ('compared', 'differing'))
+        e_held, e_blind, e_fresh = (runs[f'{name}-e2.1'] for name in ('heldout', 'blind', 'fresh-benign'))
+        e_fp, e_examined = e_fresh['false_positives_of_examined']
+        comparison_text += (
+            f"**Engine 2.1.0.** The rows above are from engine 2.0.0. After two faults were fixed "
+            f"(research/173) the same three sets were examined again on 29 Dec 2026: "
+            f"{e_held['detected_of_n'] + e_blind['detected_of_n']} / {e_held['n'] + e_blind['n']} unseen "
+            f"malicious samples reached a tier and {e_fp} of {e_examined} examined legitimate apps did. "
+            f"{total - differing} of {total} per-sample verdicts were the same. Nothing was tuned on "
+            f"these sets, but they are no longer unseen.\n\n")
 
     parts = []
     parts.append(f'''# NetForensiq {version} — tool validation report
@@ -313,12 +335,18 @@ The rates are published with every finding in the interface and the investigatio
 * "Fired on an attack capture" is not "caught the attack". `DNS_TUNNEL_LONG_LABEL`'s firing in the
   wrccdc exercise is a CDN name (`rackcdn.com`) in a capture that happens to be an attack.
 * {len(attack_caps)} attack captures is thin, and the attack corpus contains no connection-per-callback beacon, so
-  `C2_BEACON_PERIODIC` is *untested* on attacks, not shown to fail. Both beacon rules are shown at
-  LOW because neither has been seen to fire on one.
+  `C2_BEACON_PERIODIC` is *untested* on these attacks, not shown to fail. The later captures do
+  contain such beacons, and there both beacon rules fire about as often on ordinary traffic as on
+  attacks. They and `EXFIL_VOLUME_ASYMMETRY` are shown at LOW.
+* The later captures can only restrict a rule. `RECON_PORT_SCAN` was silent on the first
+  {len(benign_caps)} ordinary captures and fired on
+  {net['rule_table']['wider']['rules']['RECON_PORT_SCAN']['benign_fired']} of the larger set, so it
+  may not count towards the CRITICAL finding.
 * With {len(benign_caps)} ordinary captures, a rule that fired on none still has a one-sided 95% upper bound
   of {pct(net['rule_table']['rules']['IOC_FEED_MATCH']['benign_upper95'])} on its true rate.
-* These runs used the working tree of 19–20 Sep 2026 before it was committed; no image or commit
-  identifier was recorded for them. They should be repeated on a tagged build.
+* These runs used {net['engine_state']}. They should be repeated on a tagged build.
+* The held-out captures were first measured on 20 Sep 2026 (research/158) and read again for this
+  table, so they are no longer unseen.
 
 Per-capture results:
 

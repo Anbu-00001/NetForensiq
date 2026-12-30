@@ -104,7 +104,7 @@ def exact_upper_95(fired, total):
     return high
 
 
-def emit(path, b_caps, b_fired, b_findings, m_caps, m_fired, measured, note):
+def emit(path, b_caps, b_fired, b_findings, m_caps, m_fired, measured, note, wider=None):
     """The table the engine publishes with each finding (capture/base_rates.py)."""
     rules = {}
     for rule in ALL_RULES:
@@ -124,6 +124,8 @@ def emit(path, b_caps, b_fired, b_findings, m_caps, m_fired, measured, note):
         'malicious_corpus': sorted(c['capture'] for c in m_caps),
         'rules': rules,
     }
+    if wider:
+        table['wider'] = wider
     with open(path, 'w') as handle:
         json.dump(table, handle, indent=1, sort_keys=True)
         handle.write('\n')
@@ -134,6 +136,10 @@ def main():
     parser.add_argument('--benign', required=True, action='append',
                         help='benign run; repeat to read several corpora as one')
     parser.add_argument('--malicious', action='append')
+    parser.add_argument('--also-benign', action='append', default=[],
+                        help='a further benign run: counted together with --benign in the '
+                             "table's `wider` part, which can only restrict a rule")
+    parser.add_argument('--also-malicious', action='append', default=[])
     parser.add_argument('--emit', help='also write the table the engine reads')
     parser.add_argument('--measured', default=date.today().isoformat())
     parser.add_argument('--note', default='research/158_NETWORK_RULES_MEASURED_AGAIN.md')
@@ -180,8 +186,16 @@ def main():
             print(f'  {rule:30s} {caps} capture(s), {count} finding(s)')
 
     if args.emit:
+        wider = None
+        if args.also_benign or args.also_malicious:
+            wb, wb_fired, _, _ = tally(summarise(args.benign + args.also_benign))
+            wm, wm_fired, _, _ = tally(summarise((args.malicious or []) + args.also_malicious))
+            wider = {'benign_captures': len(wb), 'malicious_captures': len(wm),
+                     'rules': {rule: {'benign_fired': wb_fired.get(rule, 0),
+                                      'malicious_fired': wm_fired.get(rule, 0)}
+                               for rule in ALL_RULES}}
         emit(args.emit, b_caps, b_fired, b_findings, m_caps, m_fired,
-             args.measured, args.note)
+             args.measured, args.note, wider)
         print(f'\nwrote {args.emit}')
 
     untested = [r for r in ALL_RULES if not b_fired.get(r) and not m_fired.get(r)]

@@ -31,6 +31,17 @@ hand. Three things are read from it:
    capped at LOW.** It has not been shown to tell the two apart, whatever its
    thresholds cite; it stays visible, with its numbers, so nothing is hidden.
 
+The table's `wider` part counts the same captures and 61 more, collected later
+(research/169, 173). It can only take away: a rule that fired on any ordinary
+capture there may not corroborate, although it was silent on the first 22. It
+never lifts the LOW cap, because whether the larger set should do that is an
+open decision (research/169).
+
+A rule never seen to fire on an attack may not corroborate either, since silence
+everywhere is what a rule that does not work looks like. A feed match is the
+exception: it is a lookup in a published list, not something these captures could
+show to work.
+
 A rule missing from the table is *unmeasured*, which is not the same as
 clean, and it is treated as unable to corroborate.
 """
@@ -43,6 +54,9 @@ TABLE_PATH = os.path.join(os.path.dirname(__file__), 'data', 'rule_base_rates.js
 # Never allowed to corroborate, whatever the table says: it is the
 # unsupervised signal, and it is documented as a lead rather than a finding.
 NEVER_CORROBORATES = {'ANOMALY_STATISTICAL', 'HOST_CORROBORATED'}
+
+# Lookups in somebody's published list; see the module docstring.
+LOOKUPS = {'IOC_FEED_MATCH'}
 
 
 @lru_cache(maxsize=1)
@@ -58,10 +72,18 @@ def rate(rule_id):
     return table().get('rules', {}).get(rule_id)
 
 
+def fired_anywhere(rule_id):
+    """(ordinary, attack): the most captures it fired on in either count."""
+    counts = [rate(rule_id) or {}, table().get('wider', {}).get('rules', {}).get(rule_id, {})]
+    return tuple(max(c.get(side, 0) for c in counts)
+                 for side in ('benign_fired', 'malicious_fired'))
+
+
 def may_corroborate(rule_id):
-    measured = rate(rule_id)
-    return (rule_id not in NEVER_CORROBORATES and measured is not None
-            and measured['benign_fired'] == 0)
+    if rule_id in NEVER_CORROBORATES or rate(rule_id) is None:
+        return False
+    ordinary, attack = fired_anywhere(rule_id)
+    return ordinary == 0 and (attack > 0 or rule_id in LOOKUPS)
 
 
 def unproven(rule_id):
@@ -82,13 +104,20 @@ def statement(rule_id):
     text = (f'Measured {table().get("measured", "")}: this rule fired on {bf} of {bn} '
             f'captures of ordinary traffic (true rate plausibly up to {bound:.0f}%, '
             f'95% upper bound) and on {mf} of {mn} captures of real attacks.')
-    if bf == 0 and mf == 0:
+    wider = table().get('wider', {})
+    if rule_id in wider.get('rules', {}):
+        seen = wider['rules'][rule_id]
+        text += (f' Counting captures collected later as well, {seen["benign_fired"]} of '
+                 f'{wider["benign_captures"]} ordinary and {seen["malicious_fired"]} of '
+                 f'{wider["malicious_captures"]} attack captures.')
+    ordinary, attack = fired_anywhere(rule_id)
+    if ordinary == 0 and attack == 0:
         return text + (' It has fired on neither, so it is untested rather than '
                        'validated: silence on ordinary traffic says nothing about '
                        'whether it catches anything.')
-    if bf == 0:
+    if ordinary == 0:
         return text + ' It has not been seen to fire on ordinary traffic.'
-    if mf == 0:
+    if unproven(rule_id):
         return text + (' It has not been shown to tell an attack from ordinary '
                        'traffic, so it is reported at LOW and cannot count towards '
                        'corroboration.')

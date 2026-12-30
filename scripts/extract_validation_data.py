@@ -91,6 +91,9 @@ def parse_check_log(path):
         match = LINE.match(raw)
         if match:
             side, name, label = match.groups()
+            if label.startswith('TimeoutExpired:'):
+                # The run gave up on this one, so nothing was examined: tier 0.
+                label = 'Could not be examined'
             if label not in TIER_OF_LABEL:
                 raise SystemExit(f'{path}: unknown tier label {label!r} on {name}')
             rows.append({'side': side, 'name': name, 'label': label,
@@ -188,7 +191,8 @@ def preregistration(analysis):
     }
 
 
-def engine_comparison(samples):
+def engine_comparison(samples, pairs=(('heldout-v5', 'heldout-v6'),
+                                      ('fresh-benign-v5', 'fresh-benign-v6'))):
     """
     Where the same corpus was examined by two engine images, how many samples got
     a different tier. The v6 image adds a native-code survey that no rule uses;
@@ -198,12 +202,16 @@ def engine_comparison(samples):
     for row in samples:
         by_run.setdefault(row['run'], {})[row['sha256']] = row['tier']
     out = []
-    for older, newer in (('heldout-v5', 'heldout-v6'), ('fresh-benign-v5', 'fresh-benign-v6')):
+    for older, newer in pairs:
         if older in by_run and newer in by_run:
             a, b = by_run[older], by_run[newer]
             out.append({'older': older, 'newer': newer, 'compared': len(a),
                         'differing': sum(1 for k in a if a[k] != b.get(k))})
     return out
+
+
+# The folder in mal/ that holds the network measurement the shipped table came from.
+NETWORK_RUN = 'rates_2026-12-29'
 
 
 def network_section(mal, repo):
@@ -218,11 +226,18 @@ def network_section(mal, repo):
                                'rules_fired': {rule: v['count'] for rule, v in c['by_rule'].items()}}
                 for c in captures}
 
+    # The run of 29 Dec 2026 read all 30 captures again, after the audit's fixes.
+    # The six held-out ones keep their label for how they were chosen, but they
+    # have now been measured twice, so they are no longer unseen.
+    held_out = {line.split('\t')[0] for line in
+                (mal / 'benign_pcaps_heldout' / 'corpus_manifest.tsv').read_text().splitlines()}
+    benign = load(f'{NETWORK_RUN}/benign.json')
     per_capture = {}
-    per_capture.update(results(load('base_rates_benign_v158a.json'), 'design', 'benign'))
-    per_capture.update(results(load('base_rates_benign_heldout.json'), 'held-out', 'benign'))
-    per_capture.update(results(load('base_rates_malicious_v158a.json'), 'attack', 'malicious'))
-    per_capture.update(results(load('base_rates_dns_tunnel.json'), 'attack', 'malicious'))
+    per_capture.update(results([c for c in benign if c['capture'] not in held_out],
+                               'design', 'benign'))
+    per_capture.update(results([c for c in benign if c['capture'] in held_out],
+                               'held-out', 'benign'))
+    per_capture.update(results(load(f'{NETWORK_RUN}/malicious.json'), 'attack', 'malicious'))
 
     corpus = []
     for entry in json.loads((mal / 'benign_pcaps' / 'corpus_manifest.json').read_text()):
@@ -255,8 +270,8 @@ def network_section(mal, repo):
         'rule_table': json.loads((repo / 'backend' / 'capture' / 'data' / 'rule_base_rates.json').read_text()),
         'method': 'scripts/measure_rule_base_rates.py, one child process per capture, sequential; '
                   'table built by scripts/rule_base_rate_report.py --emit',
-        'engine_state': 'the working tree of 19-20 Sep 2026, measured before the changes were '
-                        'committed; no image or commit identifier was recorded for these runs',
+        'engine_state': 'the working tree of 29 Dec 2026, commit 279ad38 with the changes of '
+                        'research/173, measured before they were committed',
     }
 
 
@@ -351,6 +366,20 @@ def main():
                 baselines_note='recorded by the run (validation_v6/baselines.sha256)',
                 hash_list=hashes['heldout'])
 
+    # Engine 2.1.0, which fixed two faults (research/173): the same three sets again,
+    # to see whether the figures above still describe the engine that ships.
+    again = analysis / 'engine_2.1'
+    if (again / 'chain.log').exists() and 'ENGINE 2.1 DONE' in (again / 'chain.log').read_text():
+        recorded = (again / 'baselines.sha256').read_text().split()[0]
+        for run_id, corpus, side, log, extra in (
+                ('heldout-e2.1', 'heldout', 'malicious', 'heldout_check', {'hash_list': hashes['heldout']}),
+                ('blind-e2.1', 'blind', 'malicious', 'blind_check', {'hash_list': hashes['blind']}),
+                ('fresh-benign-e2.1', 'fresh-benign', 'benign', 'fresh_check', {'benign_files': fresh_dir})):
+            add_run(run_id, corpus, side, again / f'{log}.txt.log', date='2026-12-29',
+                    image='netforensiq-engine:sandbox-v6 with the source of engine 2.1.0 mounted',
+                    baselines_sha=recorded,
+                    baselines_note='recorded by the run (engine_2.1/baselines.sha256)', **extra)
+
     # The corpora, described by what the manifests say about how they were chosen.
     corpora = {}
     for key in ('design', 'heldout', 'blind'):
@@ -385,6 +414,9 @@ def main():
         'corpora': corpora,
         'apk_runs': runs,
         'engine_comparison': engine_comparison(samples),
+        'engine_2_1_comparison': engine_comparison(samples, (
+            ('heldout-v6', 'heldout-e2.1'), ('blind-v6', 'blind-e2.1'),
+            ('fresh-benign-v6', 'fresh-benign-e2.1'))),
         'preregistration': preregistration(analysis),
         'network': network_section(mal, Path(__file__).resolve().parents[1]),
     }

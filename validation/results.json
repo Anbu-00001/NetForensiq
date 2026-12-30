@@ -171,6 +171,92 @@
     "3": 17,
     "4": 2
    }
+  },
+  {
+   "all_manifest_samples_present": true,
+   "baselines_note": "recorded by the run (engine_2.1/baselines.sha256)",
+   "baselines_sha256": "36e6bb24641a93d5ebae0fc5593ccfa426788ebee0765cfa43ce904c7878ec56",
+   "ci95": [
+    0.5379,
+    0.7336
+   ],
+   "corpus": "heldout",
+   "could_not_be_examined": 5,
+   "date": "2026-12-29",
+   "detected_of_n": 64,
+   "detection_rate": 0.64,
+   "engine_image": "netforensiq-engine:sandbox-v6 with the source of engine 2.1.0 mounted",
+   "examined": 95,
+   "id": "heldout-e2.1",
+   "label": "malicious",
+   "log": "analysis/engine_2.1/heldout_check.txt.log",
+   "manifest_count": 100,
+   "n": 100,
+   "reached_a_tier": 64,
+   "tiers": {
+    "0": 5,
+    "1": 31,
+    "2": 45,
+    "3": 17,
+    "4": 2
+   }
+  },
+  {
+   "all_manifest_samples_present": true,
+   "baselines_note": "recorded by the run (engine_2.1/baselines.sha256)",
+   "baselines_sha256": "36e6bb24641a93d5ebae0fc5593ccfa426788ebee0765cfa43ce904c7878ec56",
+   "ci95": [
+    0.4178,
+    0.621
+   ],
+   "corpus": "blind",
+   "could_not_be_examined": 3,
+   "date": "2026-12-29",
+   "detected_of_n": 52,
+   "detection_rate": 0.52,
+   "engine_image": "netforensiq-engine:sandbox-v6 with the source of engine 2.1.0 mounted",
+   "examined": 97,
+   "id": "blind-e2.1",
+   "label": "malicious",
+   "log": "analysis/engine_2.1/blind_check.txt.log",
+   "manifest_count": 100,
+   "n": 100,
+   "reached_a_tier": 52,
+   "tiers": {
+    "0": 3,
+    "1": 45,
+    "2": 25,
+    "3": 23,
+    "4": 4
+   }
+  },
+  {
+   "baselines_note": "recorded by the run (engine_2.1/baselines.sha256)",
+   "baselines_sha256": "36e6bb24641a93d5ebae0fc5593ccfa426788ebee0765cfa43ce904c7878ec56",
+   "ci95": 0.0331,
+   "ci95_kind": "one-sided upper bound",
+   "corpus": "fresh-benign",
+   "could_not_be_examined": 11,
+   "date": "2026-12-29",
+   "engine_image": "netforensiq-engine:sandbox-v6 with the source of engine 2.1.0 mounted",
+   "examined": 89,
+   "false_positives": 0,
+   "false_positives_of_examined": [
+    0,
+    89
+   ],
+   "id": "fresh-benign-e2.1",
+   "label": "benign",
+   "log": "analysis/engine_2.1/fresh_check.txt.log",
+   "n": 100,
+   "reached_a_tier": 0,
+   "tiers": {
+    "0": 11,
+    "1": 89,
+    "2": 0,
+    "3": 0,
+    "4": 0
+   }
   }
  ],
  "corpora": {
@@ -240,6 +326,26 @@
   "tier_0": "could not be examined \u2014 never a clean result",
   "tier_1": "examined; no harmful behaviour established \u2014 never \"safe\""
  },
+ "engine_2_1_comparison": [
+  {
+   "compared": 100,
+   "differing": 0,
+   "newer": "heldout-e2.1",
+   "older": "heldout-v6"
+  },
+  {
+   "compared": 100,
+   "differing": 0,
+   "newer": "blind-e2.1",
+   "older": "blind-v6"
+  },
+  {
+   "compared": 100,
+   "differing": 0,
+   "newer": "fresh-benign-e2.1",
+   "older": "fresh-benign-v6"
+  }
+ ],
  "engine_comparison": [
   {
    "compared": 100,
@@ -254,7 +360,7 @@
    "older": "fresh-benign-v5"
   }
  ],
- "generated": "2026-10-02T04:59:35Z",
+ "generated": "2026-12-29T16:01:10Z",
  "network": {
   "corpus": [
    {
@@ -536,7 +642,7 @@
     "source_url": "https://archive.wrccdc.org/pcaps/2018/wrccdc.2018-03-23.010014000000000.pcap.gz"
    }
   ],
-  "engine_state": "the working tree of 19-20 Sep 2026, measured before the changes were committed; no image or commit identifier was recorded for these runs",
+  "engine_state": "the working tree of 29 Dec 2026, commit 279ad38 with the changes of research/173, measured before they were committed",
   "method": "scripts/measure_rule_base_rates.py, one child process per capture, sequential; table built by scripts/rule_base_rate_report.py --emit",
   "per_capture": {
    "2024-03-14-AsyncRAT-and-XWorm-infection-traffic.pcap": {
@@ -553,7 +659,7 @@
    "2024-12-18-one-week-of-server-scans-and-probes-and-web-traffic.pcap": {
     "dns_records": 235,
     "findings": 357,
-    "flows": 166093,
+    "flows": 164170,
     "label": "malicious",
     "packets": 361992,
     "role": "attack",
@@ -573,22 +679,21 @@
    },
    "2025-12-17-testing-the-Mirai-botnet-URL-on-a-VM.pcap": {
     "dns_records": 2,
-    "findings": 53,
-    "flows": 107035,
+    "findings": 52,
+    "flows": 106923,
     "label": "malicious",
     "packets": 118105,
     "role": "attack",
     "rules_fired": {
      "ANOMALY_STATISTICAL": 50,
      "COVERT_CHANNEL_UNKNOWN_PORT": 1,
-     "ICMP_TUNNEL_OVERSIZED": 1,
      "RECON_PORT_SCAN": 1
     }
    },
    "2026-08-07-seven-days-of-scans-and-probes-and-web-traffic-hitting-my-web-server.pcap": {
     "dns_records": 164,
     "findings": 663,
-    "flows": 223120,
+    "flows": 218553,
     "label": "malicious",
     "packets": 500923,
     "role": "attack",
@@ -610,14 +715,12 @@
    },
    "CTU-Normal-13__2017-07-03_capture-win2.pcap": {
     "dns_records": 17,
-    "findings": 2,
-    "flows": 61,
+    "findings": 0,
+    "flows": 48,
     "label": "benign",
     "packets": 933,
     "role": "design",
-    "rules_fired": {
-     "ANOMALY_STATISTICAL": 2
-    }
+    "rules_fired": {}
    },
    "CTU-Normal-14__2017-07-23_capture-winFull.pcap": {
     "dns_records": 1659,
@@ -636,7 +739,7 @@
    "CTU-Normal-18__2017-09-05_capture-win4.pcap": {
     "dns_records": 364,
     "findings": 54,
-    "flows": 38147,
+    "flows": 37897,
     "label": "benign",
     "packets": 70085,
     "role": "design",
@@ -648,7 +751,7 @@
    "CTU-Normal-20__2017-04-30_win-normal.pcap": {
     "dns_records": 15075,
     "findings": 57,
-    "flows": 18830,
+    "flows": 18782,
     "label": "benign",
     "packets": 402619,
     "role": "design",
@@ -661,21 +764,20 @@
    },
    "CTU-Normal-21__2017-05-02_kali-normal.pcap": {
     "dns_records": 8624,
-    "findings": 79,
-    "flows": 10677,
+    "findings": 77,
+    "flows": 10534,
     "label": "benign",
     "packets": 442310,
     "role": "design",
     "rules_fired": {
      "ANOMALY_STATISTICAL": 50,
-     "C2_BEACON_KEEPALIVE": 28,
-     "EXFIL_VOLUME_ASYMMETRY": 1
+     "C2_BEACON_KEEPALIVE": 27
     }
    },
    "CTU-Normal-23__2017-04-18_win-normal.pcap": {
     "dns_records": 12341,
     "findings": 51,
-    "flows": 16253,
+    "flows": 16230,
     "label": "benign",
     "packets": 440177,
     "role": "design",
@@ -687,7 +789,7 @@
    "CTU-Normal-24__2017-04-19_win-normal.pcap": {
     "dns_records": 5608,
     "findings": 52,
-    "flows": 7188,
+    "flows": 7174,
     "label": "benign",
     "packets": 265141,
     "role": "design",
@@ -700,7 +802,7 @@
    "CTU-Normal-25__2017-04-25_win-normal.pcap": {
     "dns_records": 6267,
     "findings": 50,
-    "flows": 7297,
+    "flows": 7294,
     "label": "benign",
     "packets": 505248,
     "role": "held-out",
@@ -723,32 +825,32 @@
    },
    "CTU-Normal-27__2017_04_30-normal.pcap": {
     "dns_records": 26461,
-    "findings": 51,
-    "flows": 35331,
+    "findings": 52,
+    "flows": 35197,
     "label": "benign",
     "packets": 754066,
     "role": "held-out",
     "rules_fired": {
      "ANOMALY_STATISTICAL": 50,
-     "C2_BEACON_KEEPALIVE": 1
+     "C2_BEACON_KEEPALIVE": 1,
+     "C2_BEACON_PERIODIC": 1
     }
    },
    "CTU-Normal-28__2017-05-01_normal.pcap": {
     "dns_records": 8340,
-    "findings": 51,
-    "flows": 11967,
+    "findings": 50,
+    "flows": 11141,
     "label": "benign",
     "packets": 266405,
     "role": "design",
     "rules_fired": {
-     "ANOMALY_STATISTICAL": 50,
-     "RECON_PORT_SCAN": 1
+     "ANOMALY_STATISTICAL": 50
     }
    },
    "CTU-Normal-29__2017-05-01_normal.pcap": {
     "dns_records": 21097,
     "findings": 52,
-    "flows": 30168,
+    "flows": 30156,
     "label": "benign",
     "packets": 702356,
     "role": "held-out",
@@ -761,7 +863,7 @@
    "CTU-Normal-30__2017-05-01_normal.pcap": {
     "dns_records": 34663,
     "findings": 50,
-    "flows": 48031,
+    "flows": 47972,
     "label": "benign",
     "packets": 1252944,
     "role": "held-out",
@@ -772,7 +874,7 @@
    "CTU-Normal-31__2017-05-01_normal.pcap": {
     "dns_records": 40122,
     "findings": 59,
-    "flows": 53806,
+    "flows": 53504,
     "label": "benign",
     "packets": 1240240,
     "role": "held-out",
@@ -785,8 +887,8 @@
    },
    "CTU-Normal-32__2017-05-02_normal.pcap": {
     "dns_records": 54587,
-    "findings": 56,
-    "flows": 73235,
+    "findings": 55,
+    "flows": 70994,
     "label": "benign",
     "packets": 1601267,
     "role": "held-out",
@@ -794,14 +896,13 @@
      "ANOMALY_STATISTICAL": 50,
      "C2_BEACON_KEEPALIVE": 1,
      "DNS_TUNNEL_SUBDOMAIN_VOLUME": 1,
-     "EXFIL_VOLUME_ASYMMETRY": 3,
-     "RECON_PORT_SCAN": 1
+     "EXFIL_VOLUME_ASYMMETRY": 3
     }
    },
    "CTU-Normal-33__capture-new-Windows-7-Full.pcap": {
     "dns_records": 1329,
-    "findings": 56,
-    "flows": 4609,
+    "findings": 54,
+    "flows": 4528,
     "label": "benign",
     "packets": 447256,
     "role": "design",
@@ -809,8 +910,7 @@
      "ANOMALY_STATISTICAL": 50,
      "C2_BEACON_KEEPALIVE": 1,
      "COVERT_CHANNEL_UNKNOWN_PORT": 1,
-     "EXFIL_VOLUME_ASYMMETRY": 2,
-     "ICMP_TUNNEL_OVERSIZED": 2
+     "EXFIL_VOLUME_ASYMMETRY": 2
     }
    },
    "CTU-Normal-4-only-DNS__2015-03-24_capture1-only-dns.pcap": {
@@ -838,24 +938,23 @@
    },
    "CTU-Normal-7__2013-12-17_capture1.pcap": {
     "dns_records": 1075,
-    "findings": 66,
-    "flows": 2882,
+    "findings": 60,
+    "flows": 2788,
     "label": "benign",
     "packets": 471237,
     "role": "design",
     "rules_fired": {
      "ANOMALY_STATISTICAL": 50,
      "C2_BEACON_KEEPALIVE": 1,
-     "C2_BEACON_PERIODIC": 1,
+     "C2_BEACON_PERIODIC": 2,
      "COVERT_CHANNEL_UNKNOWN_PORT": 5,
-     "EXFIL_VOLUME_ASYMMETRY": 4,
-     "ICMP_TUNNEL_OVERSIZED": 5
+     "EXFIL_VOLUME_ASYMMETRY": 2
     }
    },
    "CTU-Normal-8-1__2016-09-13_win16.pcap": {
     "dns_records": 11,
     "findings": 11,
-    "flows": 522,
+    "flows": 519,
     "label": "benign",
     "packets": 1654,
     "role": "design",
@@ -866,7 +965,7 @@
    "CTU-Normal-8-2__2016-09-13_win16.pcap": {
     "dns_records": 13,
     "findings": 4,
-    "flows": 186,
+    "flows": 178,
     "label": "benign",
     "packets": 1723,
     "role": "design",
@@ -899,15 +998,14 @@
    },
    "wrccdc-2018-cyber-defence-exercise.pcap": {
     "dns_records": 2614,
-    "findings": 57,
-    "flows": 117498,
+    "findings": 54,
+    "flows": 58788,
     "label": "malicious",
     "packets": 399964,
     "role": "attack",
     "rules_fired": {
      "ANOMALY_STATISTICAL": 50,
      "DNS_TUNNEL_LONG_LABEL": 1,
-     "EXFIL_VOLUME_ASYMMETRY": 3,
      "RECON_PORT_SCAN": 3
     }
    }
@@ -947,20 +1045,20 @@
     "dns-tunnel-iodine.pcap",
     "wrccdc-2018-cyber-defence-exercise.pcap"
    ],
-   "measured": "2026-09-20",
-   "method": "research/158_NETWORK_RULES_MEASURED_AGAIN.md",
+   "measured": "2026-12-29",
+   "method": "research/173_THE_REST_OF_THE_AUDIT.md",
    "rules": {
     "ANOMALY_STATISTICAL": {
      "benign_captures": 22,
-     "benign_findings": 874,
-     "benign_fired": 22,
-     "benign_upper95": 1.0,
+     "benign_findings": 872,
+     "benign_fired": 21,
+     "benign_upper95": 0.9977,
      "malicious_captures": 8,
      "malicious_fired": 4
     },
     "C2_BEACON_KEEPALIVE": {
      "benign_captures": 22,
-     "benign_findings": 40,
+     "benign_findings": 39,
      "benign_fired": 10,
      "benign_upper95": 0.6475,
      "malicious_captures": 8,
@@ -968,9 +1066,9 @@
     },
     "C2_BEACON_PERIODIC": {
      "benign_captures": 22,
-     "benign_findings": 4,
-     "benign_fired": 4,
-     "benign_upper95": 0.3691,
+     "benign_findings": 6,
+     "benign_fired": 5,
+     "benign_upper95": 0.4198,
      "malicious_captures": 8,
      "malicious_fired": 0
     },
@@ -1000,11 +1098,11 @@
     },
     "EXFIL_VOLUME_ASYMMETRY": {
      "benign_captures": 22,
-     "benign_findings": 17,
-     "benign_fired": 8,
-     "benign_upper95": 0.5609,
+     "benign_findings": 14,
+     "benign_fired": 7,
+     "benign_upper95": 0.5155,
      "malicious_captures": 8,
-     "malicious_fired": 1
+     "malicious_fired": 0
     },
     "HOST_CORROBORATED": {
      "benign_captures": 22,
@@ -1016,11 +1114,11 @@
     },
     "ICMP_TUNNEL_OVERSIZED": {
      "benign_captures": 22,
-     "benign_findings": 7,
-     "benign_fired": 2,
-     "benign_upper95": 0.2595,
+     "benign_findings": 0,
+     "benign_fired": 0,
+     "benign_upper95": 0.1273,
      "malicious_captures": 8,
-     "malicious_fired": 1
+     "malicious_fired": 0
     },
     "IOC_FEED_MATCH": {
      "benign_captures": 22,
@@ -1032,15 +1130,65 @@
     },
     "RECON_PORT_SCAN": {
      "benign_captures": 22,
-     "benign_findings": 2,
-     "benign_fired": 2,
-     "benign_upper95": 0.2595,
+     "benign_findings": 0,
+     "benign_fired": 0,
+     "benign_upper95": 0.1273,
      "malicious_captures": 8,
      "malicious_fired": 4
     }
+   },
+   "wider": {
+    "benign_captures": 44,
+    "malicious_captures": 47,
+    "rules": {
+     "ANOMALY_STATISTICAL": {
+      "benign_fired": 40,
+      "malicious_fired": 29
+     },
+     "C2_BEACON_KEEPALIVE": {
+      "benign_fired": 14,
+      "malicious_fired": 9
+     },
+     "C2_BEACON_PERIODIC": {
+      "benign_fired": 8,
+      "malicious_fired": 10
+     },
+     "COVERT_CHANNEL_UNKNOWN_PORT": {
+      "benign_fired": 11,
+      "malicious_fired": 15
+     },
+     "DNS_TUNNEL_LONG_LABEL": {
+      "benign_fired": 1,
+      "malicious_fired": 7
+     },
+     "DNS_TUNNEL_SUBDOMAIN_VOLUME": {
+      "benign_fired": 2,
+      "malicious_fired": 6
+     },
+     "EXFIL_VOLUME_ASYMMETRY": {
+      "benign_fired": 13,
+      "malicious_fired": 14
+     },
+     "HOST_CORROBORATED": {
+      "benign_fired": 0,
+      "malicious_fired": 0
+     },
+     "ICMP_TUNNEL_OVERSIZED": {
+      "benign_fired": 0,
+      "malicious_fired": 0
+     },
+     "IOC_FEED_MATCH": {
+      "benign_fired": 0,
+      "malicious_fired": 0
+     },
+     "RECON_PORT_SCAN": {
+      "benign_fired": 3,
+      "malicious_fired": 4
+     }
+    }
    }
   },
-  "rule_table_sha256": "9b2777bd3b92ae79acd7ed015db04577b3176a4b13d3afce812608b68123099b"
+  "rule_table_sha256": "a3e7090de25deaf86b3852bb906de80280a64741a4329d86f42a7894d7fdbfaf"
  },
  "preregistration": {
   "any_signal_zero_benign_and_20_malicious": false,

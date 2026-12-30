@@ -79,7 +79,7 @@ class MeasuredFiguresTests(SimpleTestCase):
         n = limits.network_figures()
         rules = base_rates.table()['rules']
         self.assertEqual(set(n['rules_untested']),
-                         {r for r, v in rules.items() if v['benign_fired'] == 0 and v['malicious_fired'] == 0})
+                         {r for r in rules if base_rates.fired_anywhere(r) == (0, 0)})
         self.assertNotIn('ANOMALY_STATISTICAL', n['rules_firing_on_ordinary_traffic'])
 
 

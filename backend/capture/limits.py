@@ -58,9 +58,9 @@ def network_figures():
     from . import base_rates
 
     rules = base_rates.table().get('rules', {})
-    fired = sorted(r for r, v in rules.items() if v['benign_fired'] > 0 and r != 'ANOMALY_STATISTICAL')
-    untested = sorted(r for r, v in rules.items()
-                      if v['benign_fired'] == 0 and v['malicious_fired'] == 0)
+    fired = sorted(r for r in rules
+                   if base_rates.fired_anywhere(r)[0] > 0 and r != 'ANOMALY_STATISTICAL')
+    untested = sorted(r for r in rules if base_rates.fired_anywhere(r) == (0, 0))
     sample = next(iter(rules.values()), None)
     return {
         'measured': base_rates.table().get('measured'),

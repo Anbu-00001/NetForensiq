@@ -951,6 +951,42 @@ class CorroborationTests(TestCase):
         self.assertIn('9 of 16', rate['statement'])
         self.assertFalse(rate['may_corroborate'])
 
+    def test_the_wider_count_can_only_take_a_vote_away(self):
+        """
+        Measured again on 29 Dec 2026 the scan rule was silent on the 22 ordinary
+        captures it is quoted for, and fired on 3 of 44 with the later ones added.
+        """
+        from unittest import mock
+
+        from . import base_rates
+        table = self._measured(benign_fired=0)
+        rules = {'RECON_PORT_SCAN': (3, 4), 'ICMP_TUNNEL_OVERSIZED': (0, 0),
+                 'DNS_TUNNEL_LONG_LABEL': (0, 7), 'IOC_FEED_MATCH': (0, 0)}
+        table['wider'] = {'benign_captures': 44, 'malicious_captures': 47, 'rules': {
+            rule: dict(zip(('benign_fired', 'malicious_fired'), counts))
+            for rule, counts in rules.items()}}
+        for rule in ('ICMP_TUNNEL_OVERSIZED', 'IOC_FEED_MATCH'):
+            table['rules'][rule]['malicious_fired'] = 0
+        table['rules']['EXFIL_VOLUME_ASYMMETRY'].update(benign_fired=7, malicious_fired=0)
+        table['wider']['rules']['EXFIL_VOLUME_ASYMMETRY'] = {
+            'benign_fired': 13, 'malicious_fired': 14}
+        with mock.patch('capture.base_rates.table', return_value=table):
+            self.assertEqual({r for r in rules if base_rates.may_corroborate(r)},
+                             {'DNS_TUNNEL_LONG_LABEL', 'IOC_FEED_MATCH'})
+            self.assertIn('3 of 44 ordinary and 4 of 47 attack',
+                          base_rates.statement('RECON_PORT_SCAN'))
+            self.assertIn('It fires on ordinary traffic', base_rates.statement('RECON_PORT_SCAN'))
+            self.assertIn('untested', base_rates.statement('ICMP_TUNNEL_OVERSIZED'))
+            # And it never lifts the LOW cap.
+            self.assertTrue(base_rates.unproven('EXFIL_VOLUME_ASYMMETRY'))
+            self.assertIn('reported at LOW', base_rates.statement('EXFIL_VOLUME_ASYMMETRY'))
+
+    def test_the_shipped_table_lets_only_a_feed_match_corroborate(self):
+        from . import base_rates
+        from .detection import RULE_IDS
+        self.assertEqual({r for r in RULE_IDS if base_rates.may_corroborate(r)},
+                         {'IOC_FEED_MATCH'})
+
     def test_a_host_flagged_by_several_rules_is_summarised_as_critical(self):
         session = self._compromised(self._measured(benign_fired=0))
 
