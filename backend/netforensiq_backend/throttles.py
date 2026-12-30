@@ -26,6 +26,9 @@ RATES = {
     'login': ('LOGIN_THROTTLE_RATE', '8/hour'),
     # Attempts at one account from any number of addresses (accounts/throttles.py).
     'login_user': ('LOGIN_USER_THROTTLE_RATE', '10/hour'),
+    # Renewing a signed-in session, per source address. Generous, because a whole
+    # office can share one address and being refused here signs an officer out.
+    'token_refresh': ('TOKEN_REFRESH_THROTTLE_RATE', '600/hour'),
     'register': ('REGISTER_THROTTLE_RATE', '5/hour'),
     'approval_status': ('APPROVAL_STATUS_THROTTLE_RATE', '20/hour'),
     'public_verify': ('PUBLIC_VERIFY_THROTTLE_RATE', '60/hour'),

@@ -86,6 +86,7 @@ class FlowSerializer(serializers.ModelSerializer):
             'id', 'session',
             'src_ip', 'src_port', 'dst_ip', 'dst_port', 'protocol',
             'initiator_ip', 'initiator_port', 'initiator_confirmed', 'peer_ip',
+            'service_port', 'initiator_acked',
             'packets_sent', 'packets_received', 'bytes_sent', 'bytes_received',
             'total_bytes', 'total_packets',
             'first_seen', 'last_seen', 'duration_seconds',
@@ -106,15 +107,21 @@ class FlowSerializer(serializers.ModelSerializer):
 
     def get_peer_ip(self, obj):
         """The endpoint that is not the initiator — i.e. who was contacted."""
-        if obj.initiator_ip == obj.src_ip:
-            return obj.dst_ip
-        return obj.src_ip
+        return obj.server_ip
 
 
 class FlowSummarySerializer(serializers.ModelSerializer):
-    """Lightweight shape for long flow tables."""
+    """
+    Lightweight shape for long flow tables.
+
+    dst_ip and dst_port here are the end that was contacted. The columns of the
+    same name hold whichever address sorts last as text, so a list read straight
+    from them showed the client as its own destination.
+    """
 
     total_bytes = serializers.SerializerMethodField()
+    dst_ip = serializers.CharField(source='server_ip', read_only=True)
+    dst_port = serializers.IntegerField(source='service_port', read_only=True)
 
     class Meta:
         model = Flow
@@ -162,6 +169,9 @@ class CaptureSessionSerializer(serializers.ModelSerializer):
             'capture_start', 'capture_end', 'capture_duration_seconds',
             'packet_count', 'byte_count', 'flow_count',
             'started_by', 'started_by_username', 'error_message',
+            # What the capture holds and the import did not read: a list of
+            # sentences, [] when everything was read, null when not recorded.
+            'unread',
             'detection_count',
             # The monitored network is a property of this capture, not of the
             # install, and every egress finding depends on it. Published so an

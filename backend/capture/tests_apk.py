@@ -186,6 +186,28 @@ class ExaminationViewTests(TestCase):
         import hashlib
         self.assertEqual(body['sealed_sha256'], hashlib.sha256(wrapped).hexdigest())
 
+    def test_the_whole_report_is_kept_and_an_investigator_can_read_it(self):
+        self.client.force_authenticate(user=self.examiner)
+        full = dict(self.report, behaviours=[{'id': 'beh.example', 'title': 'Reads messages'}])
+        with mock.patch('capture.apk_views.run_examination', return_value=full):
+            shown = self.post(factories.apk()).json()
+
+        self.client.force_authenticate(user=self.investigator)
+        listed = self.client.get('/api/samples/examinations/').json()
+        self.assertEqual(listed['count'], 1)
+        self.assertTrue(listed['results'][0]['has_report'])
+        self.assertNotIn('report', listed['results'][0])
+        kept = self.client.get(f"/api/samples/examinations/{shown['examination_id']}/").json()
+        self.assertEqual(kept['report']['behaviours'], full['behaviours'])
+        self.assertEqual(kept['report']['exhibit_number'], shown['exhibit_number'])
+
+    def test_examinations_need_an_account_and_a_real_number(self):
+        self.assertEqual(self.client.get('/api/samples/examinations/').status_code, 401)
+        self.client.force_authenticate(user=self.investigator)
+        self.assertEqual(self.client.get('/api/samples/examinations/9999/').status_code, 404)
+        self.assertEqual(
+            self.client.get('/api/samples/examinations/?exhibit=x').status_code, 400)
+
     def test_an_encrypted_archive_opens_with_the_conventional_password(self):
         pyzipper = __import__('pyzipper')
         buffer = io.BytesIO()

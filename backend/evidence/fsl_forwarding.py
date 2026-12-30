@@ -38,7 +38,10 @@ Nothing here should be described as an ICJS or CCTNS integration.
 
 from django.utils import timezone
 
+from capture.outcome import not_read
+
 from .certificate_pdf import ist
+from .service import end_of_log
 
 # The examinations a network capture can actually be sent for.
 #
@@ -60,6 +63,72 @@ EXAMINATIONS = (
 )
 
 
+APK_EXAMINATIONS = (
+    ('integrity', 'Verification of the exhibit hash against the accompanying '
+                  'certificate under section 63(4) BSA'),
+    ('behaviour', 'Examination of the application for the permissions, components and '
+                  'code by which it could intercept messages, control the device or '
+                  'contact an operator'),
+    ('origin', 'Identification of the signing certificate, and comparison with the '
+               'genuine application it presents itself as'),
+    ('infrastructure', 'Identification of the servers, accounts and addresses the '
+                       'application is built to contact'),
+)
+
+OTHER_EXAMINATIONS = (EXAMINATIONS[0],)
+
+CAPTURE_SUFFIXES = ('.pcap', '.pcapng', '.cap')
+APK_SUFFIXES = ('.apk', '.xapk', '.apks', '.apkm')
+
+
+def exhibit_type(evidence):
+    """('capture' | 'apk' | 'file', what the letter calls it)."""
+    name = (evidence.original_filename or evidence.stored_path or '').lower()
+    if evidence.apk_examinations.exists() or name.endswith(APK_SUFFIXES):
+        return 'apk', 'Android application package'
+    if evidence.sessions.exists() or name.endswith(CAPTURE_SUFFIXES):
+        return 'capture', 'Network packet capture'
+    return 'file', 'Digital file'
+
+
+def _preliminary(evidence, kind):
+    """What this office's own examination amounts to, as sentences that are true."""
+    if kind == 'apk':
+        exam = evidence.apk_examinations.first()
+        if exam is None:
+            return 'This office has not examined the application.', {}
+        return (
+            f'An automated examination of the application on '
+            f'{ist(exam.examined_at):%d/%m/%Y} placed it in tier {exam.tier} '
+            f'({exam.tier_label}), using engine version {exam.engine_version or "not recorded"}.'
+        ), {}
+
+    session = evidence.sessions.order_by('-id').first()
+    if session is None:
+        return 'This office has not examined the exhibit.', {}
+    by_severity = {}
+    for severity in session.detections.standing().values_list('severity', flat=True):
+        by_severity[severity] = by_severity.get(severity, 0) + 1
+    total = sum(by_severity.values())
+    noun = 'finding' if total == 1 else 'findings'
+    if session.state == session.State.RUNNING:
+        return (f'An automated examination of the capture is still running. It has '
+                f'recorded {total} {noun} so far.' if total else
+                'An automated examination of the capture is still running.'), by_severity
+    if session.state == session.State.FAILED:
+        text = 'An automated examination of the capture was started and did not finish'
+        if session.error_message:
+            text += f' ({session.error_message.strip().rstrip(".")})'
+        text += (f'. It had recorded {total} {noun} by then.' if total
+                 else '. It says nothing about what the capture contains.')
+        return text, by_severity
+    text = f'An automated examination recorded {total} {noun} (NetForensiq {_engine_version()}).'
+    missed = not_read(session)
+    if missed:
+        text += ' ' + ' '.join(missed)
+    return text, by_severity
+
+
 def build_package(evidence, *, requested=(), officer=None, addressed_to='',
                   sections='', remarks=''):
     """
@@ -69,21 +138,13 @@ def build_package(evidence, *, requested=(), officer=None, addressed_to='',
     the API and any future integrator without a second transcription — which is
     the whole point.
     """
-    # `sessions`, not `session`: the reverse accessor from an exhibit to the
-    # captures analysed from it is plural, and asking for the singular returned
-    # None without complaining — so the letter reported zero findings for an
-    # exhibit that had thirty-five. An exhibit is normally analysed once, so
-    # the most recent is the one this letter describes.
-    session = evidence.sessions.order_by('-id').first()
     certificate = evidence.certificates.order_by('-generated_at').first()
-    findings = list(session.detections.all()) if session else []
+    kind, description = exhibit_type(evidence)
+    statement, by_severity = _preliminary(evidence, kind)
 
-    by_severity = {}
-    for finding in findings:
-        by_severity[finding.severity] = by_severity.get(finding.severity, 0) + 1
-
+    offered = {'apk': APK_EXAMINATIONS, 'capture': EXAMINATIONS}.get(kind, OTHER_EXAMINATIONS)
     chosen = [
-        (key, text) for key, text in EXAMINATIONS
+        (key, text) for key, text in offered
         if not requested or key in requested
     ]
 
@@ -102,6 +163,7 @@ def build_package(evidence, *, requested=(), officer=None, addressed_to='',
         # The exhibit, as sealed.
         'exhibit': {
             'exhibit_number': evidence.exhibit_number,
+            'description': description,
             'original_filename': evidence.original_filename,
             'size_bytes': evidence.file_size_bytes,
             'sha256': evidence.sha256_hash,
@@ -123,6 +185,7 @@ def build_package(evidence, *, requested=(), officer=None, addressed_to='',
 
         'custody': {
             'entries': evidence.custody_events.count(),
+            'end_of_log': end_of_log(evidence),
             'last_action': (
                 evidence.custody_events.order_by('-sequence').first().get_action_display()
                 if evidence.custody_events.exists() else None
@@ -132,7 +195,8 @@ def build_package(evidence, *, requested=(), officer=None, addressed_to='',
         # What this office already found, so the FSL knows what is being
         # corroborated rather than starting cold.
         'preliminary_findings': {
-            'total': len(findings) if session else 0,
+            'statement': statement,
+            'total': sum(by_severity.values()),
             'by_severity': by_severity,
             'engine_version': _engine_version(),
         },
@@ -160,10 +224,11 @@ def render_forwarding_letter(evidence, path=None, **kwargs):
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.platypus import (
-        Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+        SimpleDocTemplate, Spacer, Table, TableStyle,
     )
 
     from .certificate_pdf import _e as escape, _styles
+    from .pdf_text import Paragraph
 
     data = build_package(evidence, **kwargs)
     styles = _styles()
@@ -196,7 +261,8 @@ def render_forwarding_letter(evidence, path=None, **kwargs):
 
     story = [
         para('FORWARDING LETTER AND MEMO OF EVIDENCE', styles['title']),
-        para('Digital exhibit — network packet capture', styles['subtitle']),
+        para(f"Digital exhibit — {esc(data['exhibit']['description'].lower().replace('android', 'Android'))}",
+             styles['subtitle']),
         Spacer(1, 6),
     ]
 
@@ -227,7 +293,7 @@ def render_forwarding_letter(evidence, path=None, **kwargs):
         para('2. EXHIBIT FORWARDED', styles['annex']),
         table([
             ('Exhibit number', data['exhibit']['exhibit_number']),
-            ('Description', 'Network packet capture (.pcap)'),
+            ('Description', data['exhibit']['description']),
             ('Original filename', data['exhibit']['original_filename']),
             ('Size', f"{data['exhibit']['size_bytes']:,} bytes"),
             ('Sealed at', f"{ist(data['exhibit']['sealed_at']):%d/%m/%Y %H:%M:%S} IST"),
@@ -235,7 +301,7 @@ def render_forwarding_letter(evidence, path=None, **kwargs):
             ('Origin', data['exhibit']['provenance']),
         ]),
         Spacer(1, 4),
-        para('3. SEAL — HASH VALUES AT THE TIME OF SEIZURE', styles['annex']),
+        para('3. SEAL — HASH VALUES WHEN TAKEN INTO CUSTODY', styles['annex']),
         para(
             'These are the values recorded when the exhibit was taken into '
             'custody, before it was read for analysis. The receiving officer '
@@ -249,7 +315,7 @@ def render_forwarding_letter(evidence, path=None, **kwargs):
             ('Certificate complete',
              'Yes — both parts signed' if data['certificate']['complete']
              else 'No — Part B not yet countersigned'),
-            ('Custody entries', data['custody']['entries']),
+            ('Custody log ends at', data['custody']['end_of_log']),
         ]),
         Spacer(1, 6),
         para('4. EXAMINATION REQUESTED', styles['annex']),
@@ -262,12 +328,10 @@ def render_forwarding_letter(evidence, path=None, **kwargs):
         Spacer(1, 6),
         para('5. PRELIMINARY EXAMINATION BY THIS OFFICE', styles['annex']),
         para(
-            f"An automated examination recorded "
-            f"{data['preliminary_findings']['total']} findings "
-            f"(NetForensiq {data['preliminary_findings']['engine_version']}). "
-            f"These are provided so the laboratory knows what is being put to "
-            f"it; they are the output of this office's own tooling and are not "
-            f"a substitute for examination.",
+            f"{esc(data['preliminary_findings']['statement'])} "
+            f"This is stated so the laboratory knows what is being put to it; it is "
+            f"the output of this office's own tooling and is not a substitute for "
+            f"examination.",
             styles['body'],
         ),
     ]

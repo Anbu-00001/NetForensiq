@@ -11,10 +11,10 @@ tethering rather than an on-device app is the right route for an exhibit.
 """
 
 import os
-import tempfile
 
 from django.core.management.base import BaseCommand, CommandError
 
+from evidence import scratch
 from capture.phone_bridge import (
     adb_devices, find_tethered_interface, list_interfaces,
     pull_pcapdroid_capture,
@@ -37,6 +37,10 @@ class Command(BaseCommand):
         parser.add_argument('--filter', default='',
                             help='BPF filter, e.g. "not port 22".')
         parser.add_argument('--name', default='', help='Session label.')
+        parser.add_argument(
+            '--home-net', default='',
+            help='The network the phone is on, e.g. 192.168.42.0/24. Rules about '
+                 'traffic leaving it only look at addresses inside it.')
         parser.add_argument(
             '--provenance', default='',
             help='Where this came from: seized | reference | synthetic. '
@@ -106,7 +110,7 @@ class Command(BaseCommand):
             raise CommandError('Give --duration or --count so the capture ends.')
 
         self._check_privileges()
-        record = self._seal_target(opts)
+        provenance, officer = self._require_provenance(opts), self._officer(opts)
 
         self.stdout.write(self.style.WARNING(
             f"Capturing on {iface} for {opts['duration']}s — everything the "
@@ -118,7 +122,16 @@ class Command(BaseCommand):
             duration=opts['duration'],
             bpf_filter=opts['filter'],
             name=opts['name'] or f'phone-{iface}',
-            user=record[1] if record else None,
+            user=officer,
+            home_net=opts['home_net'],
+            seal={
+                'provenance': provenance,
+                'case_reference': opts['case'],
+                'fir_number': opts['fir'],
+                'police_station': opts['police_station'],
+                'seized_from': opts['seized_from'],
+                'acquisition_notes': 'A phone tethered to this computer over USB.',
+            },
         )
         self._report(session, flows, dns)
 
@@ -126,7 +139,7 @@ class Command(BaseCommand):
         provenance = self._require_provenance(opts)
         officer = self._officer(opts)
 
-        tmp_dir = tempfile.mkdtemp(prefix='netforensiq-phone-')
+        tmp_dir = scratch.new_folder('phone')
         target = os.path.join(tmp_dir, 'phone-capture.pcap')
         path, explanation = pull_pcapdroid_capture(target)
         if not path:
@@ -153,16 +166,13 @@ class Command(BaseCommand):
             ))
             session, (flows, dns) = run_pcap_import(
                 pcap_path=record.stored_path,
+                home_net=opts['home_net'],
                 name=opts['name'] or 'phone-capture',
                 user=officer,
                 evidence=record,
             )
         finally:
-            for cleanup in (lambda: os.remove(target), lambda: os.rmdir(tmp_dir)):
-                try:
-                    cleanup()
-                except OSError:
-                    pass
+            scratch.discard(tmp_dir)
 
         self._report(session, flows, dns)
 
@@ -199,10 +209,6 @@ class Command(BaseCommand):
                 f'account that exists, not to a name typed at a console.'
             )
 
-    def _seal_target(self, opts):
-        """Validate the evidence arguments before spending a minute capturing."""
-        return self._require_provenance(opts), self._officer(opts)
-
     def _report(self, session, flows, dns):
         self.stdout.write(self.style.SUCCESS(
             f"\nSession #{session.id} '{session.name}'\n"
@@ -210,6 +216,14 @@ class Command(BaseCommand):
             f'  Flows   : {flows}\n'
             f'  DNS     : {dns}'
         ))
+        record = session.evidence
+        if record:
+            self.stdout.write(self.style.SUCCESS(
+                f'  Exhibit : {record.exhibit_number}\n'
+                f'  SHA-256 : {record.sha256_hash}'))
+        else:
+            self.stdout.write(self.style.WARNING(
+                '  Nothing was sealed: no packets were captured.'))
         self.stdout.write(
             '\nMost phone traffic is TLS, so what was recorded is who was '
             'contacted, when, how often and how much — not message content.'

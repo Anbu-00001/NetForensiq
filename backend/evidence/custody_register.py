@@ -38,7 +38,7 @@ be manufacturing the very attestation the direction exists to obtain.
 from django.utils import timezone
 
 from .models import CustodyEvent
-from .service import verify_custody_chain
+from .service import clock_notes, end_of_log, verify_custody_chain
 from . import timesource
 
 
@@ -60,6 +60,7 @@ ACTION_WORDING = {
     CustodyEvent.Action.CERTIFICATE_ISSUED: 'Certificate under BSA 2023 s.63 issued',
     CustodyEvent.Action.PART_B_SIGNED: 'Certificate Part B countersigned by examiner',
     CustodyEvent.Action.CASE_LINKED: 'Associated with case record',
+    CustodyEvent.Action.CASE_UNLINKED: 'Taken off case record',
     CustodyEvent.Action.KEY_REPLACED: 'Store encryption key replaced; earlier key reported lost',
     CustodyEvent.Action.LOG_GAP: 'Break in this register found',
 }
@@ -68,7 +69,9 @@ ACTION_WORDING = {
 def _actor_of(event):
     """Who made the entry, named the way a register names a person."""
     if not event.actor:
-        return 'Not recorded'
+        # The account is gone, but the badge was written into the hashed entry.
+        return (f'Badge {event.actor_badge} (account since removed)' if event.actor_badge
+                else 'Not recorded')
     user = event.actor
     name = (f'{user.first_name} {user.last_name}'.strip() or user.username)
     badge = event.actor_badge or getattr(user, 'badge_id', '')
@@ -134,6 +137,7 @@ def build_register(evidence):
         'entries': entries,
         'integrity': {
             'chain_intact': chain_ok,
+            'end_of_log': end_of_log(evidence),
             'problems': problems,
             # A register that says "verified" without saying what verified it is
             # asking to be taken on trust.
@@ -149,5 +153,6 @@ def build_register(evidence):
         # than one that says so. The register carries the state of the clock
         # that stamped it.
         'clock': timesource.summary_line(),
+        'clock_notes': clock_notes(evidence),
         'demonstration_only': evidence.is_demonstration_only,
     }

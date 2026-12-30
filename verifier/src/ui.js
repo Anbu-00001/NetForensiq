@@ -13,10 +13,22 @@
   var state = { text: null, name: '', result: null, fileLines: [] };
   var $ = function (id) { return document.getElementById(id); };
 
+  // Invisible characters in a file name can reverse its reading order. They are
+  // written out, as the printed documents do; the two joiners belong to Gujarati
+  // and Hindi spelling and stay.
+  var HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+  function visible(text) {
+    return String(text).replace(HIDDEN, function (c) {
+      if (c === '\n' || c === '\u200c' || c === '\u200d') { return c; }
+      return '[U+' + ('000' + c.codePointAt(0).toString(16).toUpperCase()).slice(-Math.max(4,
+        c.codePointAt(0).toString(16).length)) + ']';
+    });
+  }
+
   function el(tag, className, text) {
     var node = document.createElement(tag);
     if (className) { node.className = className; }
-    if (text !== undefined && text !== null) { node.textContent = text; }
+    if (text !== undefined && text !== null) { node.textContent = visible(text); }
     return node;
   }
 
@@ -36,6 +48,15 @@
 
   function banner(result, hasFingerprintCheck) {
     var box = el('div', 'banner');
+    var unchecked = ((result.manifest && result.manifest.exhibits) || []).filter(function (ex) {
+      return ex.content_check.intact === null || ex.content_check.intact === undefined;
+    });
+    if (result.checks.some(function (c) { return c.id === 'newer'; })) {
+      box.classList.add('warn');
+      box.textContent = 'Not checked — this verifier is older than the package.';
+      box.appendChild(el('small', '', 'Get a newer nfverify.html, by a route you trust, and open the package with that.'));
+      return box;
+    }
     if (!result.ok) {
       box.classList.add('bad');
       box.textContent = 'This package does not verify.';
@@ -50,6 +71,11 @@
       box.textContent = 'Intact — but not yet confirmed to come from the laboratory.';
       box.appendChild(el('small', '', 'The package is unaltered and its custody chain holds. ' +
         'Enter the fingerprint the laboratory gave you to confirm who signed it.'));
+    }
+    if (result.ok && unchecked.length) {
+      box.appendChild(el('small', '', 'The laboratory could not check its own stored copy of ' +
+        unchecked.map(function (ex) { return ex.exhibit_number; }).join(', ') +
+        ' when it made this package. See the checks below.'));
     }
     return box;
   }
@@ -115,7 +141,8 @@
     r.checks.forEach(function (c) { lines.push('[' + c.level.toUpperCase() + '] ' + c.text); });
     if (r.fingerprint) { lines.push('', 'Signing key fingerprint: ' + V.displayFingerprint(r.fingerprint)); }
     if (state.fileLines.length) { lines.push('', 'Files checked:'); state.fileLines.forEach(function (l) { lines.push('  ' + l); }); }
-    lines.push('', 'Result: ' + (r.ok ? 'verified' : 'DOES NOT VERIFY'));
+    var older = r.checks.some(function (c) { return c.id === 'newer'; });
+    lines.push('', 'Result: ' + (r.ok ? 'verified' : older ? 'NOT CHECKED (newer format)' : 'DOES NOT VERIFY'));
     return lines.join('\n');
   }
 
@@ -172,16 +199,35 @@
     });
   }
 
+  // Everything about the previous package leaves the page before the next one is
+  // read, so that nothing can stand beside the wrong name (audit, bug 8).
+  var turn = 0;
+  function clear(name) {
+    turn += 1;
+    state.text = null; state.result = null; state.fileLines = []; state.name = name;
+    $('pkgtext').textContent = name;
+    $('fileresults').textContent = '';
+    render();
+    return turn;
+  }
+
+  function refuse(id, text) {
+    state.result = { ok: false, checks: [{ id: id, level: 'fail', text: text }], fingerprint: null, manifest: null };
+    render();
+  }
+
   function loadPackage(file) {
+    var mine = clear(file.name);
     if (file.size > 64 * 1024 * 1024) {
-      state.text = null; state.result = { ok: false, checks: [{ id: 'size', level: 'fail',
-        text: 'this is too large to be a case package (' + bytes(file.size) + ')' }], fingerprint: null, manifest: null };
-      state.name = file.name; render(); return;
+      refuse('size', 'this is too large to be a case package (' + bytes(file.size) + ')');
+      return;
     }
     readText(file).then(function (text) {
-      state.text = text; state.name = file.name;
-      $('pkgtext').textContent = file.name;
+      if (mine !== turn) { return; }
+      state.text = text;
       run();
+    }).catch(function (e) {
+      if (mine === turn) { refuse('read', 'this file could not be read: ' + e.message); }
     });
   }
 
@@ -193,8 +239,11 @@
     row.appendChild(bar); row.appendChild(status);
     $('fileresults').appendChild(row);
 
+    var mine = turn;
     V.hashFile(file, function (done, total) { bar.value = Math.round(done * 100 / Math.max(total, 1)); })
       .then(function (digests) {
+        // The package was changed while this file was being hashed.
+        if (mine !== turn || !state.result || !state.result.manifest) { return; }
         row.removeChild(bar);
         var match = V.matchFile(state.result.manifest, digests);
         var line;

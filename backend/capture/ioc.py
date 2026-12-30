@@ -45,8 +45,11 @@ import hashlib
 import io
 import ipaddress
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone as dt_timezone
 from urllib.parse import urlparse
+
+from django.db import transaction
+from django.utils import timezone
 
 from .models import IOCFeed, IOCIndicator
 
@@ -76,17 +79,73 @@ def _published_from(text):
     stamp = match.group(1).replace('T', ' ')
     try:
         return datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S').replace(
-            tzinfo=timezone.utc)
+            tzinfo=dt_timezone.utc)
     except ValueError:
         return None
+
+
+def canonical_address(value):
+    """
+    An address in the one form it is compared in, or ''.
+
+    IPv6 has many spellings of one address (RFC 5952), and a feed writing
+    `2001:0DB8:0:0:0:0:0:1` never matched a capture that shows `2001:db8::1`.
+    Accepts a port and the brackets an IPv6 address needs with one.
+    """
+    text = (value or '').strip().strip('"').lower()
+    bracketed = re.match(r'^\[([^\]]+)\](?::\d+)?$', text)
+    if bracketed:
+        text = bracketed.group(1)
+    elif re.match(r'^[\d.]+:\d+$', text):
+        text = text.rsplit(':', 1)[0]
+    try:
+        parsed = ipaddress.ip_address(text.split('%', 1)[0])
+    except ValueError:
+        return ''
+    mapped = getattr(parsed, 'ipv4_mapped', None)
+    return str(mapped or parsed)
+
+
+def canonical_name(value):
+    """
+    A host name in the one form it is compared in, or ''.
+
+    Takes what feeds and captures write around it: a trailing dot, a port, a
+    `*.` wildcard, an ad-block rule (`||name^`).
+    """
+    name = (value or '').strip().strip('"').lower()
+    name = re.sub(r'^\|\|', '', name)
+    name = re.sub(r'\^.*$', '', name)
+    name = re.sub(r':\d+$', '', name)
+    name = re.sub(r'^\*\.', '', name).rstrip('.')
+    return name if _DOMAIN.match(name) and not canonical_address(name) else ''
 
 
 def _classify_address(value):
-    try:
-        parsed = ipaddress.ip_address(value)
-    except ValueError:
+    address = canonical_address(value)
+    if not address:
         return None
-    return IOCIndicator.Kind.IPV6 if parsed.version == 6 else IOCIndicator.Kind.IPV4
+    return IOCIndicator.Kind.IPV6 if ':' in address else IOCIndicator.Kind.IPV4
+
+
+# Sites where anybody can publish a file under one shared host name. A feed row
+# for a single file there says nothing about the site, and listing the host made
+# every visit to github.com a HIGH finding (audit of 28 Dec 2026, bug 49).
+#
+# [OUR HEURISTIC] A short list kept by hand, so it is incomplete: a site missing
+# from it still matches on its exact name. Services that give each customer a
+# name of their own (evil.github.io) are not here, because that name is specific.
+SHARED_HOSTS = frozenset({
+    'github.com', 'raw.githubusercontent.com', 'objects.githubusercontent.com',
+    'gist.github.com', 'gist.githubusercontent.com', 'codeload.github.com',
+    'gitlab.com', 'bitbucket.org', 'sourceforge.net', 'drive.google.com',
+    'docs.google.com', 'drive.usercontent.google.com', 'sites.google.com',
+    'storage.googleapis.com', 'firebasestorage.googleapis.com', 'dropbox.com',
+    'www.dropbox.com', 'dl.dropboxusercontent.com', 'onedrive.live.com', '1drv.ms',
+    'cdn.discordapp.com', 'media.discordapp.net', 'discord.com', 'telegram.org',
+    't.me', 'mega.nz', 'www.mediafire.com', 'mediafire.com', 'pastebin.com',
+    'paste.ee', 'transfer.sh', 'files.catbox.moe', 'archive.org', 's3.amazonaws.com', 'bit.ly', 'tinyurl.com', 'ipfs.io', 'web.archive.org',
+})
 
 
 def _rows(text):
@@ -102,89 +161,128 @@ def _csv_fields(line):
     return next(csv.reader(io.StringIO(line)), [])
 
 
-def parse(text, fmt):
+class Reading:
+    """What one feed file held: its entries, its date and the lines not used."""
+
+    def __init__(self, published):
+        self.published = published
+        self.found = []
+        self.skipped = 0
+        self.shared_hosts = 0
+        self._seen = {}
+
+    def add(self, kind, value, context='', listed_on=None, line='', from_url=False):
+        if not value:
+            return False
+        known = self._seen.get((kind, value))
+        if known is not None:
+            # A name listed by itself outranks the same name taken from an address.
+            known['from_url'] = known['from_url'] and from_url
+            return True
+        row = {
+            'kind': kind, 'value': value[:512], 'context': context.strip()[:300],
+            'listed_on': listed_on, 'source_line': line[:2000], 'from_url': from_url,
+        }
+        self._seen[(kind, value)] = row
+        self.found.append(row)
+        return True
+
+
+# Names a hosts file maps that are not entries of a list.
+_HOSTS_FILE_LOCAL = {'localhost', 'localhost.localdomain', 'broadcasthost', 'local'}
+
+
+def _plain_domains(line):
     """
-    (indicators, published_on) for one feed file.
+    The names on one line of a domain list.
+
+    A hosts file writes `0.0.0.0 evil.example`. The first word was read as the
+    domain, so every line of such a file became the one entry "0.0.0.0".
+    """
+    words = line.split('#', 1)[0].replace(',', ' ').split()
+    if words and canonical_address(words[0]):
+        words = [w for w in words[1:] if w.lower() not in _HOSTS_FILE_LOCAL]
+        return [n for n in map(canonical_name, words) if n]
+    name = canonical_name(words[0]) if words else ''
+    return [name] if name else []
+
+
+def read_feed(text, fmt):
+    """
+    One feed file, as a Reading.
 
     An indicator is a dict, not a model instance, so parsing is testable
     without a database and so a malformed file is rejected before anything is
     written.
 
-    Rows that do not parse are **skipped, not guessed at**. A feed format that
-    changed upstream should import fewer entries and be noticed, rather than
-    importing garbage that later matches something.
+    Rows that do not parse are **skipped, not guessed at**, and counted. A feed
+    format that changed upstream should import fewer entries and be noticed,
+    rather than importing garbage that later matches something.
     """
-    published = _published_from(text)
-    found = []
-    seen = set()
-
-    def add(kind, value, context='', listed_on=None, line=''):
-        value = (value or '').strip().strip('"').lower()
-        if not value:
-            return
-        key = (kind, value)
-        if key in seen:
-            return
-        seen.add(key)
-        found.append({
-            'kind': kind, 'value': value, 'context': context.strip()[:300],
-            'listed_on': listed_on, 'source_line': line[:2000],
-        })
+    reading = Reading(_published_from(text))
+    add = reading.add
+    kinds = IOCIndicator.Kind
 
     for line in _rows(text):
+        used = False
         if fmt == IOCFeed.Format.PLAIN_IP:
-            kind = _classify_address(line.split()[0] if line.split() else '')
-            if kind:
-                add(kind, line.split()[0], line=line)
+            word = re.split(r'[\s,;]', line.strip(), maxsplit=1)[0]
+            used = add(_classify_address(word), canonical_address(word), line=line)
 
         elif fmt == IOCFeed.Format.PLAIN_DOMAIN:
-            candidate = line.split()[0] if line.split() else ''
-            if _DOMAIN.match(candidate):
-                add(IOCIndicator.Kind.DOMAIN, candidate, line=line)
+            for name in _plain_domains(line):
+                used = add(kinds.DOMAIN, name, line=line)
 
         elif fmt == IOCFeed.Format.FEODO_IP:
             # first_seen_utc,dst_ip,dst_port,c2_status,last_online,malware
             fields = _csv_fields(line)
-            if len(fields) < 2:
-                continue
-            kind = _classify_address(fields[1].strip())
-            if not kind:
-                continue
-            context_bits = []
-            if len(fields) > 5 and fields[5].strip():
-                context_bits.append(fields[5].strip())
-            if len(fields) > 2 and fields[2].strip():
-                context_bits.append(f'port {fields[2].strip()}')
-            add(kind, fields[1], ' · '.join(context_bits),
-                _date_or_none(fields[0]), line)
+            address = canonical_address(fields[1]) if len(fields) > 1 else ''
+            if address:
+                context_bits = []
+                if len(fields) > 5 and fields[5].strip():
+                    context_bits.append(fields[5].strip())
+                if fields[2:3] and fields[2].strip():
+                    context_bits.append(f'port {fields[2].strip()}')
+                used = add(_classify_address(address), address, ' · '.join(context_bits),
+                           _date_or_none(fields[0]), line)
 
         elif fmt == IOCFeed.Format.URLHAUS:
             # id,dateadded,url,url_status,last_online,threat,tags,link,reporter
             fields = _csv_fields(line)
-            if len(fields) < 3:
-                continue
-            url = fields[2].strip()
-            if not url:
-                continue
-            threat = fields[5].strip() if len(fields) > 5 else ''
-            add(IOCIndicator.Kind.URL, url, threat,
-                _date_or_none(fields[1]), line)
-            # The host is indexed too: a capture sees a name resolved and a
-            # connection made, and almost never the full path.
-            host = (urlparse(url).hostname or '').strip()
+            url = fields[2].strip().lower() if len(fields) > 2 else ''
+            try:
+                host = (urlparse(url).hostname or '') if '://' in url else ''
+            except ValueError:
+                host = ''
             if host:
-                kind = _classify_address(host)
-                add(kind or IOCIndicator.Kind.DOMAIN, host,
-                    threat, _date_or_none(fields[1]), line)
+                threat = fields[5].strip() if len(fields) > 5 else ''
+                listed = _date_or_none(fields[1])
+                used = add(kinds.URL, url, threat, listed, line)
+                # The host is indexed too: a capture sees a name resolved and a
+                # connection made, and almost never the full path. It stands for
+                # that one address, so it is marked, and a shared site is left out.
+                address, name = canonical_address(host), canonical_name(host)
+                if name in SHARED_HOSTS:
+                    reading.shared_hosts += 1
+                else:
+                    add(_classify_address(address) if address else kinds.DOMAIN,
+                        address or name, threat, listed, line, from_url=True)
 
-    return found, published
+        reading.skipped += not used
+    return reading
+
+
+def parse(text, fmt):
+    """(indicators, published_on) for one feed file. See read_feed."""
+    reading = read_feed(text, fmt)
+    return reading.found, reading.published
 
 
 def _date_or_none(value):
     value = (value or '').strip()
     for pattern in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%d'):
         try:
-            return datetime.strptime(value, pattern).replace(tzinfo=timezone.utc)
+            return datetime.strptime(value, pattern).replace(tzinfo=dt_timezone.utc)
         except ValueError:
             continue
     return None
@@ -198,10 +296,17 @@ def import_feed(path, *, name, fmt, retrieved_on, source='', licence='',
     Refuses an empty parse rather than creating a feed with no entries: a feed
     row that exists and matches nothing looks exactly like a feed that is
     working and finding nothing, and the difference matters.
+
+    A newer version of a feed replaces the one before it: the older rows stay on
+    record and stop matching. Every version ever imported used to go on
+    matching, so an address the publisher had cleared was still reported as
+    listed. An older version than the one in use is refused for the same reason.
     """
-    data = open(path, 'rb').read()
+    with open(path, 'rb') as handle:
+        data = handle.read()
     text = data.decode('utf-8', errors='replace')
-    indicators, published = parse(text, fmt)
+    reading = read_feed(text, fmt)
+    indicators, published = reading.found, reading.published
 
     if not indicators:
         raise ValueError(
@@ -210,13 +315,37 @@ def import_feed(path, *, name, fmt, retrieved_on, source='', licence='',
             f'feed that silently matches nothing.'
         )
 
+    current = IOCFeed.objects.filter(name=name, retired_at__isnull=True)
+    newer = current.filter(retrieved_on__gt=retrieved_on).order_by('-retrieved_on').first()
+    if newer:
+        raise ValueError(
+            f'A newer version of "{name}" is already in use, retrieved on '
+            f'{newer.retrieved_on}. Importing the one from {retrieved_on} would bring '
+            f'back entries that have since been removed. To keep both, give this one a '
+            f'different name.')
+
+    with transaction.atomic():
+        current.update(retired_at=timezone.now())
+        feed = _store(
+            reading, name=name, source=source, fmt=fmt, path=path, data=data,
+            retrieved_on=retrieved_on, published=published, licence=licence,
+            notes=notes, imported_by=imported_by)
+    feed.shared_hosts = reading.shared_hosts
+    return feed
+
+
+def _store(reading, *, name, source, fmt, path, data, retrieved_on, published,
+           licence, notes, imported_by):
+    indicators = reading.found
     feed = IOCFeed.objects.create(
         name=name, source=source, fmt=fmt,
         file_name=getattr(path, 'name', str(path)).split('/')[-1],
         file_sha256=digest(data), file_bytes=len(data),
         retrieved_on=retrieved_on, published_on=published,
         licence=licence, notes=notes,
-        entry_count=len(indicators), imported_by=imported_by,
+        entry_count=len(indicators), rows_skipped=reading.skipped,
+        url_count=sum(i['kind'] == IOCIndicator.Kind.URL for i in indicators),
+        imported_by=imported_by,
     )
     IOCIndicator.objects.bulk_create(
         [IOCIndicator(feed=feed, **row) for row in indicators],
@@ -239,18 +368,25 @@ def _staleness(feed, captured_at):
     basis = feed.published_on
     if basis is None:
         basis = datetime.combine(
-            feed.retrieved_on, datetime.min.time(), tzinfo=timezone.utc)
+            feed.retrieved_on, datetime.min.time(), tzinfo=dt_timezone.utc)
     return round((basis - captured_at).total_seconds() / 86400, 1)
 
 
 def _index(kinds):
-    """{value: [indicator, …]} for the kinds asked for, across every feed."""
+    """
+    {value: [indicator, …]} for the kinds asked for, across the feeds in use.
+
+    Values are put in the compared form here as well as at import, so feeds
+    imported before that was done match like the others.
+    """
     index = {}
     rows = (IOCIndicator.objects
-            .filter(kind__in=kinds)
+            .filter(kind__in=kinds, feed__retired_at__isnull=True)
             .select_related('feed'))
     for row in rows:
-        index.setdefault(row.value, []).append(row)
+        value = canonical_address(row.value) or canonical_name(row.value)
+        if value:
+            index.setdefault(value, []).append(row)
     return index
 
 
@@ -268,7 +404,7 @@ def match_session(session):
     """
     from .detection import is_internal, session_home_networks
 
-    if not IOCFeed.objects.exists():
+    if not IOCFeed.objects.filter(retired_at__isnull=True).exists():
         return []
 
     networks = session_home_networks(session)
@@ -309,12 +445,11 @@ def match_session(session):
 
     for flow in flows:
         internal = flow.initiator_ip or flow.src_ip
-        peer = flow.dst_ip if internal == flow.src_ip else flow.src_ip
 
         for address in {flow.src_ip, flow.dst_ip}:
             if not address or is_internal(address, networks):
                 continue
-            for indicator in address_index.get(address.lower(), []):
+            for indicator in address_index.get(canonical_address(address), []):
                 record(indicator, flow=flow, subject=internal, observed=address,
                        where='conversation endpoint', seen_at=flow.first_seen)
 
@@ -324,7 +459,7 @@ def match_session(session):
                 continue
             for indicator in _names_matching(name_index, name):
                 record(indicator, flow=flow, subject=internal,
-                       observed=name.lower(), where=where,
+                       observed=canonical_name(name) or name.lower(), where=where,
                        seen_at=flow.first_seen)
 
     for record_row in session.dns_records.all().only(   # session_id: see above
@@ -352,7 +487,7 @@ def _names_matching(index, observed):
     is what a listed domain means. It must not match `notevil.example`, which a
     naive substring test would — the check walks label boundaries.
     """
-    name = (observed or '').strip().lower().rstrip('.')
+    name = canonical_name(observed)
     if not name:
         return []
 
@@ -360,5 +495,6 @@ def _names_matching(index, observed):
     labels = name.split('.')
     for cut in range(len(labels) - 1):
         candidate = '.'.join(labels[cut:])
-        out.extend(index.get(candidate, []))
+        out.extend(row for row in index.get(candidate, [])
+                   if cut == 0 or not row.from_url)
     return out

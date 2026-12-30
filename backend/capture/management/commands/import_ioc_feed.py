@@ -74,6 +74,21 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS(
             f'Imported {feed.entry_count} indicator(s) as "{feed.name}".'))
+        if feed.url_count:
+            self.stdout.write(
+                f'  {feed.url_count} of them are full web addresses. They are compared '
+                f'with what app packages contain, not with traffic.')
+        if getattr(feed, 'shared_hosts', 0):
+            self.stdout.write(
+                f'  {feed.shared_hosts} rows name a file on a site many people use '
+                f'(github.com and the like). The site itself was not listed.')
+        if feed.rows_skipped:
+            self.stdout.write(self.style.WARNING(
+                f'  {feed.rows_skipped} rows could not be read and were left out.'))
+        retired = IOCFeed.objects.filter(name=feed.name, retired_at__isnull=False).count()
+        if retired:
+            self.stdout.write(
+                f'  replaces     {retired} earlier version(s), which no longer match')
         self.stdout.write(f'  sha256       {feed.file_sha256}')
         self.stdout.write(f'  retrieved on {feed.retrieved_on} (as stated)')
         self.stdout.write(

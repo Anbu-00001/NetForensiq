@@ -43,7 +43,7 @@ identical flows, identical DNS records and identical findings.
 import socket
 from struct import unpack_from
 
-from scapy.utils import RawPcapNgReader, RawPcapReader
+from .capfile import CaptureFile
 
 # Resolved once. These are hot-loop calls and the attribute lookup is not free.
 _inet_ntoa = socket.inet_ntoa
@@ -54,6 +54,13 @@ _AF_INET6 = socket.AF_INET6
 _ETH_IPV4 = 0x0800
 _ETH_IPV6 = 0x86DD
 _VLAN_TPIDS = (0x8100, 0x88A8, 0x9100)
+_ETH_PPPOE = 0x8864                     # PPPoE session stage, RFC 2516
+_ETH_MPLS = (0x8847, 0x8848)            # RFC 3032, RFC 5332
+_ETHERTYPE_NAMES = {
+    0x0806: 'ARP', 0x8035: 'RARP', 0x88CC: 'LLDP', 0x8863: 'PPPoE discovery',
+    0x888E: 'EAPOL', 0x8809: 'link aggregation', 0x9000: 'loopback test',
+    0x88E5: 'MACsec', 0x893A: 'IEEE 1905',
+}
 
 # IP protocol numbers.
 _PROTO_ICMP = 1
@@ -97,6 +104,33 @@ def supports(linktype):
     return linktype in SUPPORTED_LINKTYPES
 
 
+def _through_encapsulation(data, et, off, n):
+    """
+    Look through PPPoE and MPLS to the IP header they carry.
+
+    Both are ordinary on an Internet provider's side of a line. Unread, their
+    frames were dropped and not even counted (field audit, F-17).
+    """
+    if et == _ETH_PPPOE:
+        # Version/type, code, session, length (6 octets), then the PPP protocol.
+        if off + 8 > n:
+            return None, 0
+        ppp = unpack_from('!H', data, off + 6)[0]
+        return {0x0021: _ETH_IPV4, 0x0057: _ETH_IPV6}.get(ppp), off + 8
+    if et in _ETH_MPLS:
+        for _ in range(8):
+            if off + 4 > n:
+                return None, 0
+            bottom = data[off + 2] & 1
+            off += 4
+            if bottom:
+                # MPLS does not say what it carries; the version nibble does.
+                version = data[off] >> 4 if off < n else 0
+                return {4: _ETH_IPV4, 6: _ETH_IPV6}.get(version), off
+        return None, 0
+    return et, off
+
+
 def _network_offset(data, linktype, n):
     """
     Return (ethertype, offset_of_IP_header), or (None, 0) if unreadable.
@@ -117,7 +151,7 @@ def _network_offset(data, linktype, n):
             et = unpack_from('!H', data, off + 2)[0]
             off += 4
             depth += 1
-        return et, off
+        return _through_encapsulation(data, et, off, n)
 
     if linktype in (DLT_RAW_12, DLT_RAW_101):
         # No link header; the IP version nibble is the only discriminator.
@@ -138,12 +172,12 @@ def _network_offset(data, linktype, n):
     if linktype == DLT_LINUX_SLL:
         if n < 16:
             return None, 0
-        return unpack_from('!H', data, 14)[0], 16
+        return _through_encapsulation(data, unpack_from('!H', data, 14)[0], 16, n)
 
     if linktype == DLT_LINUX_SLL2:
         if n < 20:
             return None, 0
-        return unpack_from('!H', data, 0)[0], 20
+        return _through_encapsulation(data, unpack_from('!H', data, 0)[0], 20, n)
 
     if linktype in (DLT_NULL, DLT_LOOP):
         # A 4-byte host-order (NULL) or network-order (LOOP) address family.
@@ -166,7 +200,7 @@ def parse(data, linktype=DLT_ETHERNET):
     Extract the flow-relevant fields from one captured frame.
 
     Returns `(src_ip, dst_ip, protocol, sport, dport, tcp_flags, payload,
-    data_len)` or `None` when the frame carries no IP conversation this model describes
+    data_len, seq)` or `None` when the frame carries no IP conversation this model describes
     (ARP, STP, LLDP, a truncated header, an unsupported link type).
 
     `tcp_flags` is the raw flag byte; the caller decodes it. `payload` is a
@@ -208,7 +242,7 @@ def parse(data, linktype=DLT_ETHERNET):
         # conversations on port 0.
         frag_off = unpack_from('!H', data, off + 6)[0] & 0x1FFF
         if frag_off:
-            return src, dst, 'OTHER', 0, 0, 0, b'', 0
+            return src, dst, 'OTHER', 0, 0, 0, b'', 0, 0
 
     elif et == _ETH_IPV6:
         if off + 40 > n:
@@ -236,7 +270,7 @@ def parse(data, linktype=DLT_ETHERNET):
                 # Same reasoning as IPv4: only offset zero holds the transport
                 # header.
                 if unpack_from('!H', data, toff + 2)[0] & 0xFFF8:
-                    return src, dst, 'OTHER', 0, 0, 0, b'', 0
+                    return src, dst, 'OTHER', 0, 0, 0, b'', 0, 0
                 proto = data[toff]
                 toff += 8
             else:
@@ -267,7 +301,8 @@ def parse(data, linktype=DLT_ETHERNET):
         flags = data[toff + 13]
         start = toff + doff
         return src, dst, 'TCP', sport, dport, flags, (
-            data[start:] if start < n else b''), max(0, end - start)
+            data[start:] if start < n else b''), max(0, min(end, n) - start), (
+            unpack_from('!I', data, toff + 4)[0])
 
     if proto == _PROTO_UDP:
         if toff + 8 > n:
@@ -289,7 +324,7 @@ def parse(data, linktype=DLT_ETHERNET):
         # matching the RFC, because the recorded findings were derived with
         # the dissector's reading.
         payload = data[start:] if start < n else b''
-        return src, dst, 'UDP', sport, dport, 0, payload, len(payload)
+        return src, dst, 'UDP', sport, dport, 0, payload, len(payload), 0
 
     if proto == _PROTO_ICMP:
         if toff + 4 > n:
@@ -308,7 +343,7 @@ def parse(data, linktype=DLT_ETHERNET):
         # capture, and necessary, because the entropy of an ICMP payload is
         # what the tunnelling rule reads.
         return (src, dst, 'ICMP', 0, (data[toff] * 256) + data[toff + 1], 0,
-                data[toff:], n - toff)
+                data[toff:], n - toff, 0)
 
     # ICMPv6 is deliberately NOT classified as ICMP.
     #
@@ -320,7 +355,29 @@ def parse(data, linktype=DLT_ETHERNET):
     # different flows depending on which reader ran, and would quietly change
     # findings on IPv6 captures as a side effect of a performance change.
     # Those are two separate decisions and this is only the first one.
-    return src, dst, 'OTHER', 0, 0, 0, b'', 0
+    return src, dst, 'OTHER', 0, 0, 0, b'', 0, 0
+
+
+def why_unread(data, linktype=DLT_ETHERNET):
+    """In a word or two, why `parse` returned None. Only called when it did."""
+    if linktype not in SUPPORTED_LINKTYPES:
+        return f'link type {linktype}'
+    n = len(data)
+    et, _off = _network_offset(data, linktype, n)
+    if et in (_ETH_IPV4, _ETH_IPV6):
+        return 'header cut short'
+    if linktype == DLT_ETHERNET and n >= 14:
+        raw = unpack_from('!H', data, 12)[0]
+        if raw < 0x0600:
+            return 'IEEE 802.3'         # a length, not a type: STP and its like
+        et = raw if et is None else et
+    if et is None:
+        return 'header cut short' if n < 14 else 'unidentified'
+    return ethertype_name(et)
+
+
+def ethertype_name(et):
+    return _ETHERTYPE_NAMES.get(et, f'EtherType 0x{et:04x}')
 
 
 # ICMP message types whose header carries id and seq (RFC 792 echo, timestamp,
@@ -395,8 +452,8 @@ def iter_frames(path):
     """
     Yield `(frame_bytes, timestamp, linktype)` for every packet in a capture.
 
-    Handles both classic pcap and pcapng — `RawPcapReader` dispatches on the
-    file magic — and returns the raw bytes without dissecting anything.
+    A thin view of `capfile.CaptureFile`, for callers that do not need to know
+    what could not be read. The import uses CaptureFile directly, because it does.
 
     On timestamps
     =============
@@ -412,53 +469,15 @@ def iter_frames(path):
     representable value rather than accumulating two separate roundings the
     way `sec + usec * 1e-6` would.
     """
-    reader = RawPcapReader(str(path))
-    is_ng = isinstance(reader, RawPcapNgReader)
-
-    try:
-        if is_ng:
-            # pcapng carries the link type and timestamp resolution per
-            # interface, so both arrive with each packet rather than once in
-            # a file header.
-            for data, meta in reader:
-                resolution = meta.tsresol or 1000000
-                ticks = (meta.tshigh << 32) + meta.tslow
-                yield data, ticks / resolution, meta.linktype
-        else:
-            # Classic pcap: one link type for the file, and a magic number
-            # that says whether the sub-second field counts microseconds or
-            # nanoseconds.
-            linktype = reader.linktype
-            denominator = 1000000000 if reader.nano else 1000000
-            for data, meta in reader:
-                yield data, (meta.sec * denominator + meta.usec) / denominator, linktype
-    finally:
-        reader.close()
+    with CaptureFile(path) as capture:
+        for data, timestamp, linktype, _wire_length in capture:
+            yield data, timestamp, linktype
 
 
 def linktype_of(path):
-    """
-    The link type of a capture, read from its header alone.
-
-    Used to decide before ingest whether the fast path can read this file at
-    all. pcapng declares the link type per interface, so a file with any
-    interface this module cannot read is reported by its first such interface
-    and the caller falls back for the whole file — a mixed-link-type capture
-    is rare, and splitting one across two parsers is not worth the risk of the
-    two disagreeing.
-    """
-    reader = RawPcapReader(str(path))
-    try:
-        if isinstance(reader, RawPcapNgReader):
-            types = {i[0] for i in reader.interfaces} if reader.interfaces else set()
-            if not types:
-                # No IDB seen yet: read one packet, which forces the header
-                # blocks to be parsed, and ask again.
-                for _data, meta in reader:
-                    return meta.linktype
-                return None
-            unsupported = types - SUPPORTED_LINKTYPES
-            return next(iter(unsupported)) if unsupported else next(iter(types))
-        return reader.linktype
-    finally:
-        reader.close()
+    """The link type of a capture: of the file, or of its first pcapng packet."""
+    with CaptureFile(path) as capture:
+        if capture.linktype is None:
+            for _data, _time, linktype, _wire_length in capture:
+                return linktype
+        return capture.linktype

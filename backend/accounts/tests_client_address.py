@@ -8,7 +8,10 @@ X-Forwarded-For, taken as given. Rotating that header got fifteen wrong
 passwords past an eight-an-hour limit, and a signed-in user stored the text
 '6.6.6.6|forged' as a custody entry's IP address. These tests are those attacks.
 """
+from unittest import skipIf
+
 from django.core.cache import cache
+from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
 from evidence.models import CustodyEvent, EvidenceRecord
@@ -95,6 +98,7 @@ class CustodyAddress(CaseFixtureMixin, TestCase):
         self.assertEqual(record_custody(self.record, CustodyEvent.Action.VIEWED,
                                         actor_ip=' 192.0.2.4 ').actor_ip, '192.0.2.4')
 
+    @skipIf(connection.vendor == 'postgresql', "PostgreSQL's inet column refuses the text itself")
     def test_the_server_check_rejects_a_pipe_written_around_it(self):
         """An entry written before this fix, or by direct database access."""
         event = record_custody(self.record, CustodyEvent.Action.VIEWED, actor_ip='192.0.2.4')

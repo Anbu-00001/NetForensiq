@@ -65,12 +65,16 @@ RESERVED_PREFIXES = ('api/', 'admin/', 'static/', 'media/')
 
 INDEX = 'index.html'
 
-# Vite writes a content hash into every asset filename, so an asset URL refers
-# to exactly one immutable body — it can be cached for as long as the browser
-# likes. index.html carries no hash and is how a new build is discovered, so it
+# Vite writes a content hash into every filename under assets/, so such a URL
+# refers to exactly one immutable body — it can be cached for as long as the
+# browser likes. Files copied from public/ keep their own names: nfverify.html
+# was sent as immutable for a year, so a corrected verifier would not have been
+# fetched (audit of 28 Dec 2026, bug 45). index.html carries no hash and is how a new build is discovered, so it
 # must never be cached. Getting this backwards is how an officer ends up
 # looking at yesterday's interface after an update.
 ASSET_CACHE_CONTROL = f'public, max-age={365 * 24 * 60 * 60}, immutable'
+# Kept, and checked against the server before each use.
+FILE_CACHE_CONTROL = 'no-cache'
 INDEX_CACHE_CONTROL = 'no-cache, no-store, must-revalidate'
 
 # The interface keeps its sign-in tokens in sessionStorage, which any script
@@ -213,7 +217,8 @@ def serve_frontend(request, path=''):
             if _looks_like_a_file(path) or not _is_navigation(request, path):
                 raise
         else:
-            response.headers['Cache-Control'] = ASSET_CACHE_CONTROL
+            response.headers['Cache-Control'] = (
+                ASSET_CACHE_CONTROL if path.startswith('assets/') else FILE_CACHE_CONTROL)
             return response
 
     response = serve_static(request, INDEX, document_root=root)

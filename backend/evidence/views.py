@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from django.conf import settings
+from django.db.models import Exists, OuterRef, ProtectedError
 from django.http import FileResponse, HttpResponse
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -17,16 +18,23 @@ from rest_framework.serializers import (
 )
 
 from accounts.models import AuditLog, User
-from accounts.permissions import IsExaminer, IsInvestigatorOrReadOnly
+from accounts.permissions import IsAdministrator, IsInvestigatorOrReadOnly, MayBeExaminer
 from accounts.utils import get_client_ip, log_action
+from netforensiq_backend.listing import SearchableList
+from netforensiq_backend.request_data import body, choice, identifier, text
 
-from . import case_package, signing
+from . import access, case_package, signing
 from .certificate_pdf import render_certificate_pdf
 from .custody_register import build_register
-from .models import Case, CaseAssignment, CustodyEvent, EvidenceRecord, Section63Certificate
+from .models import (
+    Case, CaseAssignment, CustodianRelationship, CustodyEvent, EvidenceRecord,
+    Section63Certificate,
+)
 from .service import (
+    clock_notes,
     IntegrityRefused, integrity_detail, issue_certificate, link_evidence_to_case,
-    record_custody, sign_part_b, verify_custody_chain,
+    is_examiner_for, record_custody, record_receipt,
+    record_transfer, sign_part_b, unlink_evidence_from_case, verify_custody_chain,
 )
 
 
@@ -65,6 +73,8 @@ class EvidenceRecordSerializer(ModelSerializer):
     provenance_label = CharField(source='get_provenance_display', read_only=True)
     is_demonstration_only = BooleanField(read_only=True)
     case_number = CharField(source='case.case_number', read_only=True, default='')
+    # Exhibit numbers under which these same bytes were also sealed.
+    same_file_as = SerializerMethodField()
 
     class Meta:
         model = EvidenceRecord
@@ -79,12 +89,33 @@ class EvidenceRecordSerializer(ModelSerializer):
             'provenance', 'provenance_label', 'provenance_detail',
             'is_demonstration_only',
             'case', 'case_number', 'encrypted_at_rest', 'encryption_algorithm',
+            'scene_digest', 'same_file_as',
         ]
+
+    def get_same_file_as(self, record):
+        if not getattr(record, 'has_copy', True):
+            return []
+        numbers = (EvidenceRecord.objects.filter(sha256_hash=record.sha256_hash)
+                   .exclude(pk=record.pk).order_by('created_at')
+                   .values_list('exhibit_number', flat=True))
+        request = self.context.get('request')
+        return access.same_file(request.user, numbers) if request else list(numbers)
 
 
 class Section63CertificateSerializer(ModelSerializer):
     is_complete = BooleanField(read_only=True)
     exhibit_number = CharField(source='evidence.exhibit_number', read_only=True)
+    # Whether the account asking may sign Part B, by the rule sign_part_b applies.
+    # The page used to work it out from the role and got it wrong for an officer
+    # who is the expert on one case only.
+    may_countersign = SerializerMethodField()
+
+    def get_may_countersign(self, certificate):
+        user = getattr(self.context.get('request'), 'user', None)
+        return bool(
+            user and not certificate.part_b_signed_at
+            and certificate.part_a_user_id != user.pk
+            and is_examiner_for(user, certificate.evidence))
 
     class Meta:
         model = Section63Certificate
@@ -172,11 +203,14 @@ def _signed_package_response(request, records, case=None):
 
     text, summary = case_package.build_case_package(records, case=case, private_key=key)
     numbers = ', '.join(summary['exhibits'])
+    unchecked = summary['content_not_checked']
+    content = ('intact' if summary['all_content_intact']
+               else f'NOT INTACT for {", ".join(summary["content_failed"])}'
+               if summary['content_failed'] else f'not checked for {", ".join(unchecked)}')
     log_action(
         request, AuditLog.Action.EXPORT_EVIDENCE, user=request.user,
         username_attempted=request.user.username,
-        detail=(f'Exported signed case package for {numbers} '
-                f'(content {"intact" if summary["all_content_intact"] else "NOT INTACT"})'),
+        detail=f'Exported signed case package for {numbers} (content {content})',
     )
 
     name = (case.case_number if case else records[0].exhibit_number)
@@ -187,7 +221,13 @@ def _signed_package_response(request, records, case=None):
     return response
 
 
-class CaseViewSet(viewsets.ModelViewSet):
+def _certificate_fields(data, names):
+    """The named certificate fields from a request, each within its column."""
+    return {name: text(data, name, limit=Section63Certificate._meta.get_field(name).max_length)
+            for name in names}
+
+
+class CaseViewSet(SearchableList, viewsets.ModelViewSet):
     """
     Investigations.
 
@@ -200,38 +240,94 @@ class CaseViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInvestigatorOrReadOnly]
     serializer_class = CaseSerializer
     queryset = Case.objects.prefetch_related('assignments__officer', 'exhibits')
+    search_in = ('case_number', 'title', 'fir_number', 'police_station')
+
+    def get_queryset(self):
+        return access.cases(self.request.user, super().get_queryset())
 
     def perform_create(self, serializer):
         case = serializer.save(created_by=self.request.user)
         log_action(
-            self.request, AuditLog.Action.VIEW_EVIDENCE, user=self.request.user,
+            self.request, AuditLog.Action.CHANGE_CASE, user=self.request.user,
             username_attempted=self.request.user.username,
             detail=f'Created case {case.case_number} ({case.title})',
         )
+
+    def perform_update(self, serializer):
+        """
+        Editing a case changes what its register and letters print, so what it
+        said before is kept in the audit log.
+        """
+        case = serializer.instance
+        before = {name: getattr(case, name) for name in serializer.validated_data}
+        serializer.save()
+        changes = '; '.join(
+            f'{name}: {before[name]!s} -> {getattr(case, name)!s}'
+            for name in before if before[name] != getattr(case, name))
+        if changes:
+            log_action(self.request, AuditLog.Action.CHANGE_CASE, user=self.request.user,
+                       username_attempted=self.request.user.username,
+                       detail=f'Changed case {case.case_number}. {changes}')
 
     @action(detail=True, methods=['post'])
     def assign(self, request, pk=None):
         """Put an officer on this case in a stated capacity."""
         case = self.get_object()
-        officer_id = request.data.get('officer')
-        role = request.data.get('role')
-        if not officer_id or role not in CaseAssignment.Role.values:
+        data = body(request)
+        officer_id = identifier(data, 'officer')
+        username = text(data, 'username', limit=150)
+        role = text(data, 'role')
+        if not (officer_id or username) or role not in CaseAssignment.Role.values:
             return Response(
-                {'detail': 'officer and a valid role are required.'},
+                {'detail': 'officer (or username) and a valid role are required.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        officer = (User.objects.filter(pk=officer_id) if officer_id
+                   else User.objects.filter(username=username)).first()
+        if officer is None or not officer.is_approved:
+            return Response({'detail': 'No such officer with an approved account.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        # The capacity that lets somebody sign Part B is not one investigators
+        # hand to each other: that would undo the separation the role makes.
+        if role == CaseAssignment.Role.EXPERT and not (
+                IsAdministrator().has_permission(request, self)
+                or officer.role == User.Role.EXPERT):
+            return Response(
+                {'detail': f'{officer.username} does not hold FSL / Examiner clearance. '
+                           'Only an administrator can put another officer on a case as its '
+                           'expert.'},
+                status=status.HTTP_403_FORBIDDEN)
+        officer_id = officer.pk
         assignment, created = CaseAssignment.objects.update_or_create(
-            case=case, officer_id=officer_id,
+            case=case, officer=officer,
             defaults={'role': role, 'assigned_by': request.user},
         )
         log_action(
-            request, AuditLog.Action.VIEW_EVIDENCE, user=request.user,
+            request, AuditLog.Action.CHANGE_CASE, user=request.user,
             username_attempted=request.user.username,
             detail=(f'{"Assigned" if created else "Changed"} officer '
                     f'{officer_id} as {role} on case {case.case_number}'),
         )
         return Response(CaseAssignmentSerializer(assignment).data,
                         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'])
+    def unassign(self, request, pk=None):
+        """Take an officer off this case."""
+        case = self.get_object()
+        assignment = case.assignments.select_related('officer').filter(
+            pk=identifier(body(request), 'assignment', required=True)).first()
+        if assignment is None:
+            return Response({'detail': 'That officer is not on this case.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        line = f'{assignment.officer.username} ({assignment.role})'
+        assignment.delete()
+        log_action(
+            request, AuditLog.Action.CHANGE_CASE, user=request.user,
+            username_attempted=request.user.username,
+            detail=f'Took {line} off case {case.case_number}',
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['post'])
     def package(self, request, pk=None):
@@ -248,7 +344,8 @@ class CaseViewSet(viewsets.ModelViewSet):
         """Attach a sealed exhibit to this case, recording it in the chain."""
         case = self.get_object()
         try:
-            record = EvidenceRecord.objects.get(pk=request.data.get('evidence'))
+            record = access.exhibits(request.user, EvidenceRecord.objects).get(
+                pk=identifier(body(request), 'evidence', required=True))
         except EvidenceRecord.DoesNotExist:
             return Response({'detail': 'No such exhibit.'},
                             status=status.HTTP_404_NOT_FOUND)
@@ -258,13 +355,60 @@ class CaseViewSet(viewsets.ModelViewSet):
             )
         except ValueError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
-        return Response(EvidenceRecordSerializer(record).data)
+        return Response(EvidenceRecordSerializer(record, context={'request': request}).data)
 
 
-class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
+    @action(detail=True, methods=['post'], url_path='unlink-exhibit')
+    def unlink_exhibit(self, request, pk=None):
+        """Take an exhibit off this case. A reason is required and is recorded."""
+        case = self.get_object()
+        data = body(request)
+        record = case.exhibits.filter(
+            pk=identifier(data, 'evidence', required=True)).first()
+        if record is None:
+            return Response({'detail': 'That exhibit is not on this case.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        try:
+            unlink_evidence_from_case(
+                record, reason=text(data, 'reason', limit=500), actor=request.user,
+                actor_ip=get_client_ip(request))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(EvidenceRecordSerializer(record, context={'request': request}).data)
+
+    def destroy(self, request, *args, **kwargs):
+        """Refused while anything is filed under the case; recorded otherwise."""
+        case = self.get_object()
+        line = f'{case.case_number} ({case.title})'
+        try:
+            case.delete()
+        except ProtectedError:
+            return Response(
+                {'detail': f'Case {case.case_number} has exhibits filed under it and cannot '
+                           f'be deleted. Take them off the case first.'},
+                status=status.HTTP_409_CONFLICT)
+        log_action(request, AuditLog.Action.CHANGE_CASE, user=request.user,
+                   username_attempted=request.user.username, detail=f'Deleted case {line}')
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class EvidenceViewSet(SearchableList, viewsets.ReadOnlyModelViewSet):
+    """The register. `?search=` looks in what is written on it; `?case=` narrows to one case."""
+
     permission_classes = [IsInvestigatorOrReadOnly]
     queryset = EvidenceRecord.objects.all()
     serializer_class = EvidenceRecordSerializer
+    search_in = ('exhibit_number', 'original_filename', 'case_reference', 'fir_number',
+                 'case__case_number', 'police_station', 'seized_from', 'sha256_hash')
+
+    def get_queryset(self):
+        queryset = (EvidenceRecord.objects.select_related('case').order_by('-created_at', '-id')
+                    .annotate(has_copy=Exists(
+                        EvidenceRecord.objects.filter(sha256_hash=OuterRef('sha256_hash'))
+                        .exclude(pk=OuterRef('pk')))))
+        queryset = access.exhibits(self.request.user, queryset)
+        case = identifier(self.request.query_params, 'case')
+        return queryset.filter(case_id=case) if case else queryset
 
     @action(detail=False, methods=['get'], url_path='signing-key')
     def signing_key(self, request):
@@ -310,6 +454,39 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
         record = self.get_object()
         return _signed_package_response(request, [record], case=record.case)
 
+    @action(detail=True, methods=['post'])
+    def transfer(self, request, pk=None):
+        """Record that this exhibit was handed to someone: to, reason, reference."""
+        record = self.get_object()
+        data = body(request)
+        try:
+            event = record_transfer(
+                record, to=text(data, 'to', limit=300), reason=text(data, 'reason', limit=500),
+                reference=text(data, 'reference', limit=200),
+                actor=request.user, actor_ip=get_client_ip(request))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(CustodyEventSerializer(event).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def receipt(self, request, pk=None):
+        """Tie this exhibit to the log it had elsewhere, from the sender's signed package."""
+        record = self.get_object()
+        upload = request.FILES.get('package')
+        if upload is None or upload.size > 20 * 1024 * 1024:
+            return Response({'detail': 'Send the sender\'s signed package as `package` '
+                                       '(20 MB at most).'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            event = record_receipt(record, upload.read().decode('utf-8'),
+                                   actor=request.user, actor_ip=get_client_ip(request))
+        except UnicodeDecodeError:
+            return Response({'detail': 'That is not a signed package.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(CustodyEventSerializer(event).data, status=status.HTTP_201_CREATED)
+
     @action(detail=True, methods=['get'])
     def custody(self, request, pk=None):
         """
@@ -333,6 +510,7 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
         return Response({
             'chain_intact': ok,
             'problems': problems,
+            'clock_notes': clock_notes(record),
             'events': CustodyEventSerializer(
                 record.custody_events.order_by('sequence'), many=True,
             ).data,
@@ -360,7 +538,8 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
         from . import posture as operator_posture, timesource
         from .crypto import describe as describe_encryption, is_encrypted
 
-        records = list(EvidenceRecord.objects.select_related('case')
+        user = request.user
+        records = list(access.exhibits(user, EvidenceRecord.objects.select_related('case'))
                        .order_by('-id'))
         latest = records[0] if records else None
 
@@ -415,12 +594,12 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
             # The obligations and the silent-failure states. Each is assembled
             # in evidence/posture.py, where the reason it earns permanent
             # screen space is written down next to it.
-            'triage': operator_posture.triage_backlog(),
-            'certificates': operator_posture.certificate_state(),
+            'triage': operator_posture.triage_backlog(user),
+            'certificates': operator_posture.certificate_state(user),
             'docket': operator_posture.case_docket(request.user),
             'store': operator_posture.store_headroom(),
-            'capture': operator_posture.capture_heartbeat(),
-            'custody': operator_posture.custody_reconciliation(),
+            'capture': operator_posture.capture_heartbeat(user),
+            'custody': operator_posture.custody_reconciliation(user),
             'feeds': operator_posture.intel_feeds(),
         })
 
@@ -541,11 +720,14 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
             remarks=request.query_params.get('remarks', ''),
         )
 
-        record_custody(
-            record, CustodyEvent.Action.EXPORTED, actor=request.user,
-            detail='FSL forwarding letter generated',
-            actor_ip=get_client_ip(request),
-        )
+        # As for a certificate download: a read-only account's request goes in
+        # the audit log and does not lengthen the exhibit's custody log.
+        if getattr(request.user, 'role', None) != User.Role.VIEWER:
+            record_custody(
+                record, CustodyEvent.Action.EXPORTED, actor=request.user,
+                detail='FSL forwarding letter generated',
+                actor_ip=get_client_ip(request),
+            )
         log_action(
             request, AuditLog.Action.EXPORT_EVIDENCE, user=request.user,
             username_attempted=request.user.username,
@@ -561,20 +743,18 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
     def certificate(self, request, pk=None):
         """Issue a BSA s.63 certificate over this exhibit."""
         record = self.get_object()
+        fields = _certificate_fields(body(request), (
+            'part_a_name', 'part_a_designation', 'part_a_organisation', 'part_a_address',
+            'part_b_name', 'part_b_designation', 'part_b_organisation',
+            'part_b_qualification', 'findings_summary'))
+        fields['part_a_relationship'] = choice(
+            body(request), 'part_a_relationship', CustodianRelationship.values)
         try:
             certificate = issue_certificate(
                 record,
                 session=None,
                 part_a_user=request.user,
-                part_a_name=request.data.get('part_a_name', ''),
-                part_a_designation=request.data.get('part_a_designation', ''),
-                part_a_organisation=request.data.get('part_a_organisation', ''),
-                part_a_address=request.data.get('part_a_address', ''),
-                part_b_name=request.data.get('part_b_name', ''),
-                part_b_designation=request.data.get('part_b_designation', ''),
-                part_b_organisation=request.data.get('part_b_organisation', ''),
-                part_b_qualification=request.data.get('part_b_qualification', ''),
-                findings_summary=request.data.get('findings_summary', ''),
+                **fields,
                 actor_ip=get_client_ip(request),
             )
         except ValueError as exc:
@@ -587,18 +767,35 @@ class EvidenceViewSet(viewsets.ReadOnlyModelViewSet):
             detail=f'Issued certificate {certificate.reference} for {record.exhibit_number}',
         )
         return Response(
-            Section63CertificateSerializer(certificate).data,
+            Section63CertificateSerializer(certificate, context={'request': request}).data,
             status=status.HTTP_201_CREATED,
         )
 
 
-class CertificateViewSet(viewsets.ReadOnlyModelViewSet):
+class CertificateViewSet(SearchableList, viewsets.ReadOnlyModelViewSet):
+    """
+    `?evidence=3,7` gives the certificates of those exhibits. The register asks
+    for the ones it is showing: from the newest fifty alone, an older exhibit
+    looked as if it had none (bug 32).
+    """
+
+    search_in = ('reference', 'evidence__exhibit_number', 'part_a_name', 'part_b_name')
+
+    def get_queryset(self):
+        queryset = access.certificates(
+            self.request.user, super().get_queryset()).order_by('-generated_at', '-id')
+        wanted = text(self.request.query_params, 'evidence', limit=5000)
+        if not wanted:
+            return queryset
+        ids = [identifier({'evidence': part}, 'evidence') for part in wanted.split(',')]
+        return queryset.filter(evidence_id__in=[pk for pk in ids if pk])
+
     permission_classes = [IsInvestigatorOrReadOnly]
     queryset = Section63Certificate.objects.select_related('evidence')
     serializer_class = Section63CertificateSerializer
 
     @action(detail=True, methods=['post'],
-            permission_classes=[IsExaminer])
+            permission_classes=[MayBeExaminer])
     def sign(self, request, pk=None):
         """
         Countersign Part B as the expert.
@@ -608,7 +805,7 @@ class CertificateViewSet(viewsets.ReadOnlyModelViewSet):
         one call would let a single account produce a complete certificate,
         which is precisely the thing the two-part form exists to prevent.
 
-        Gated on `IsExaminer` rather than the viewset's default so an
+        Gated on `MayBeExaminer` rather than the viewset's default so an
         investigator is refused at the door with a sentence explaining why,
         instead of reaching the service layer and being refused there. The
         service check stays regardless — it is the one that runs for the CLI
@@ -616,14 +813,14 @@ class CertificateViewSet(viewsets.ReadOnlyModelViewSet):
         enforced only at the HTTP edge is a rule with a way around it.
         """
         certificate = self.get_object()
+        fields = _certificate_fields(body(request), (
+            'part_b_name', 'part_b_designation', 'part_b_organisation',
+            'part_b_qualification'))
         try:
             certificate = sign_part_b(
                 certificate,
                 user=request.user,
-                name=request.data.get('part_b_name', ''),
-                designation=request.data.get('part_b_designation', ''),
-                organisation=request.data.get('part_b_organisation', ''),
-                qualification=request.data.get('part_b_qualification', ''),
+                **{name.removeprefix('part_b_'): value for name, value in fields.items()},
                 actor_ip=get_client_ip(request),
             )
         except ValueError as exc:
@@ -635,7 +832,7 @@ class CertificateViewSet(viewsets.ReadOnlyModelViewSet):
             username_attempted=request.user.username,
             detail=f'Signed Part B of {certificate.reference}',
         )
-        return Response(Section63CertificateSerializer(certificate).data)
+        return Response(Section63CertificateSerializer(certificate, context={'request': request}).data)
 
     @action(detail=True, methods=['get'])
     def pdf(self, request, pk=None):
@@ -655,8 +852,18 @@ class CertificateViewSet(viewsets.ReadOnlyModelViewSet):
         """
         certificate = self.get_object()
         stored = Path(certificate.pdf_path) if certificate.pdf_path else None
-        if stored is None or not stored.is_file():
-            # Never rendered, or the file is gone: render the current state once.
+        missing = stored is None or not stored.is_file()
+        if missing and certificate.pdf_sha256:
+            # A new rendering would show today's custody log and get a new
+            # hash, replacing the record of the document that was handed over
+            # (audit of 28 Dec 2026, bug 40).
+            return Response({'detail': (
+                f'The document issued for {certificate.reference} is missing from the '
+                f'certificate store. Its recorded SHA-256 is {certificate.pdf_sha256}. '
+                f'Restore the file from a backup, or issue a new certificate.')},
+                status=status.HTTP_409_CONFLICT)
+        if missing:
+            # Never rendered: render the current state once.
             path = render_certificate_pdf(certificate)
         else:
             digest = hashlib.sha256(stored.read_bytes()).hexdigest()
@@ -731,9 +938,13 @@ class PublicVerifyView(APIView):
     throttle_scope = 'public_verify'
 
     def get(self, request, exhibit_number):
-        record = EvidenceRecord.objects.filter(
-            exhibit_number__iexact=exhibit_number.strip(),
-        ).first()
+        # As printed first; ignoring capitals only when that leaves one exhibit.
+        # EX-7 and ex-7 can both exist, and one must never answer for the other.
+        asked = exhibit_number.replace('\x00', '').strip()
+        record = EvidenceRecord.objects.filter(exhibit_number=asked).first()
+        if record is None:
+            near = list(EvidenceRecord.objects.filter(exhibit_number__iexact=asked)[:2])
+            record = near[0] if len(near) == 1 else None
 
         if not record:
             # Same wording whichever way it fails: an exhibit that does not

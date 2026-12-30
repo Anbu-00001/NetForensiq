@@ -7,6 +7,7 @@
 // package with noble (JavaScript) and write it for Python to verify, so the
 // signature agreement is tested in both directions.
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { load } from '../lib.mjs';
 
@@ -45,6 +46,33 @@ good.signature = {
 };
 writeFileSync(join(dir, 'js-signed.out'), JSON.stringify(good));
 writeFileSync(join(dir, 'js-signed.fingerprint'), fingerprint);
+
+// Two signatures on which noble and OpenSSL differ unless both are strict.
+const L = noble.ed25519.Point.Fn.ORDER;
+const Point = noble.ed25519.Point;
+const sha512 = (...parts) => { const h = createHash('sha512'); parts.forEach((p) => h.update(p)); return h.digest(); };
+const number = (b) => BigInt('0x' + Buffer.from(b).reverse().toString('hex'));
+const bytes32 = (n) => Buffer.from(n.toString(16).padStart(64, '0'), 'hex').reverse();
+const signedBy = (key, value) => JSON.stringify({ ...good, signature: {
+  algorithm: 'ed25519', public_key: Buffer.from(key).toString('base64'),
+  key_fingerprint: createHash('sha256').update(key).digest('hex'), value: Buffer.from(value).toString('base64') } });
+const h = sha512(seed); h[0] &= 248; h[31] &= 127; h[31] |= 64;
+const a = number(h.subarray(0, 32)) % L;
+const orderEight = Point.fromHex('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a');
+const nonce = number(sha512(Buffer.from('nonce'), message)) % L;
+const R = Point.BASE.multiply(nonce).add(orderEight).toBytes();
+const k = number(sha512(R, pub, message)) % L;
+const identity = Buffer.alloc(32); identity[0] = 1;
+const odd = {
+  torsion: signedBy(pub, Buffer.concat([R, bytes32((nonce + k * a) % L)])),
+  identity: signedBy(identity, Buffer.concat([identity, Buffer.alloc(32)])),
+};
+const verdicts = [];
+for (const [name, text] of Object.entries(odd)) {
+  writeFileSync(join(dir, `${name}.out`), text);
+  verdicts.push(`${name} ${V.verifyPackage(text, '').ok ? 'ACCEPTED' : 'refused'}`);
+}
+console.log(verdicts.join(', '));
 
 if (failures.length) {
   console.error(`JS and Python disagree on ${failures.length} of ${compared} cases:\n` + failures.join('\n'));

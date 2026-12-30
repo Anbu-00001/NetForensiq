@@ -128,51 +128,250 @@
     return problems;
   }
 
+  // Entries dated before the one they follow. A wrong clock is not an altered
+  // log, so these are told to the reader and never fail the package.
+  function clockProblems(custody) {
+    var events = (custody && custody.events) || [];
+    var notes = [];
+    var utc = /\+00:00$/;
+    for (var i = 1; i < events.length; i++) {
+      var before = events[i - 1].timestamp, now = events[i].timestamp;
+      // ISO 8601 text in one zone sorts in time order; other zones are left alone.
+      if (utc.test(now) && utc.test(before) && now < before) {
+        notes.push('entry #' + events[i].sequence + ' is dated ' + now + ', earlier than the ' +
+          "entry before it (" + before + "): the laboratory's clock was changed, or was wrong, " +
+          'between them');
+      }
+    }
+    return notes;
+  }
+
+  // ── reading, strictly ──
+  //
+  // A verifier that guesses what a malformed field was meant to say will, sooner
+  // or later, guess differently from another verifier. So the shape is checked
+  // before anything in it is used, and whatever is not as expected fails. The
+  // table, the order and the wording are the same in evidence/case_package.py.
+  var MAX_DEPTH = 64;
+  var SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  var FAMILY = /^(netforensiq\.case-(?:package|manifest)\/)([1-9][0-9]{0,8})$/;
+
+  var ENTRY = [
+    ['sequence', 'whole'], ['action', 'text'], ['actor_badge', 'text'], ['actor_ip', 'text'],
+    ['detail', 'text'], ['timestamp', 'text'], ['previous_hash', 'text'], ['entry_hash', 'text']
+  ];
+  var CUSTODY = [['event_count', 'whole'], ['head_hash', 'text'], ['events', ENTRY]];
+  var CERTIFICATE = [
+    ['reference', 'text'], ['certified_sha256', 'text'],
+    ['is_complete', 'flag?'], ['pdf_sha256', 'text?']
+  ];
+  var EXHIBIT = [
+    ['evidence_id', 'whole'], ['exhibit_number', 'text'], ['sha256', 'text'],
+    ['sha1', 'text?'], ['md5', 'text?'], ['file_size_bytes', 'whole?'],
+    ['original_filename', 'text?'], ['provenance_label', 'text?'],
+    ['is_demonstration_only', 'flag?'], ['sealed_at', 'text?'],
+    ['fir_number', 'text?'], ['police_station', 'text?'],
+    ['acquisition?', [['seized_from', 'text?']]],
+    ['content_check', [['intact', 'flag?'], ['reason', 'text?'], ['computed_sha256', 'text?']]],
+    ['custody', CUSTODY],
+    ['certificates', CERTIFICATE]
+  ];
+  var MANIFEST = [
+    ['case?', [['case_number', 'text?'], ['title', 'text?'],
+               ['fir_number', 'text?'], ['police_station', 'text?']]],
+    ['tool?', [['name', 'text?'], ['version', 'text?'], ['apk_engine_version', 'text?'],
+               ['rule_base_rates_sha256', 'text?']]],
+    ['exhibits', EXHIBIT]
+  ];
+  var LISTS = ['events', 'certificates', 'exhibits'];
+
+  function isObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  // An own field, or null when it is absent.
+  function field(object, name) {
+    var own = Object.prototype.hasOwnProperty.call(object, name) ? object[name] : null;
+    return own === undefined ? null : own;
+  }
+
+  // The first thing in `value` that is not as the table says, or ''.
+  function shapeProblem(value, fields, path) {
+    if (!isObject(value)) { return (path || 'the manifest') + ' is not an object'; }
+    for (var i = 0; i < fields.length; i++) {
+      var name = fields[i][0], kind = fields[i][1];
+      var optional = /\?$/.test(name) || (typeof kind === 'string' && /\?$/.test(kind));
+      name = name.replace(/\?$/, '');
+      var where = path ? path + '.' + name : name;
+      var item = field(value, name);
+      var problem;
+      if (item === null) {
+        if (optional) { continue; }
+        return where + ' is missing';
+      }
+      if (LISTS.indexOf(name) !== -1) {
+        if (!Array.isArray(item)) { return where + ' is not a list'; }
+        for (var j = 0; j < item.length; j++) {
+          problem = shapeProblem(item[j], kind, where + '[' + j + ']');
+          if (problem) { return problem; }
+        }
+      } else if (Array.isArray(kind)) {
+        problem = shapeProblem(item, kind, where);
+        if (problem) { return problem; }
+      } else if (kind.indexOf('text') === 0 && typeof item !== 'string') {
+        return where + ' is not text';
+      } else if (kind.indexOf('whole') === 0 && !Number.isSafeInteger(item)) {
+        return where + ' is not a whole number';
+      } else if (kind.indexOf('flag') === 0 && typeof item !== 'boolean') {
+        return where + ' is not true or false';
+      }
+    }
+    return '';
+  }
+
+  // { value, refused }: refused is '' or why the text was not accepted.
+  function readJson(text) {
+    var unreadable = 'not readable as JSON (damaged, or nested far deeper than a package is)';
+    var value;
+    try { value = JSON.parse(text); }
+    catch (e) { return { value: null, refused: unreadable }; }
+    var waiting = [[value, 1]];
+    var notText = false;
+    while (waiting.length) {
+      var next = waiting.pop(), item = next[0], depth = next[1];
+      if (typeof item === 'string') {
+        notText = notText || SURROGATE.test(item);
+      } else if (item !== null && typeof item === 'object') {
+        if (depth > MAX_DEPTH) { return { value: null, refused: unreadable }; }
+        var keys = Object.keys(item);
+        for (var i = 0; i < keys.length; i++) {
+          if (!Array.isArray(item)) { waiting.push([keys[i], depth + 1]); }
+          waiting.push([item[keys[i]], depth + 1]);
+        }
+      }
+    }
+    if (notText) { return { value: null, refused: 'it holds a character that is not valid text' }; }
+    return { value: value, refused: '' };
+  }
+
+  // Whether `stated` names a later version of the format `mine`.
+  function newer(stated, mine) {
+    var theirs = typeof stated === 'string' ? FAMILY.exec(stated) : null;
+    var ours = FAMILY.exec(mine);
+    return Boolean(theirs) && theirs[1] === ours[1] && Number(theirs[2]) > Number(ours[2]);
+  }
+
+  function newerText(stated, mine) {
+    return 'this package is in a newer format (' + stated + ') than this verifier reads (' + mine +
+      '). It has not been checked, and nothing here says anything is wrong with it. ' +
+      'Use a newer verifier.';
+  }
+
+  function littleEndian(bytes) {
+    var hex = '';
+    for (var i = bytes.length - 1; i >= 0; i--) {
+      hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+    }
+    return BigInt('0x' + hex);
+  }
+
+  // noble's strict mode (zip215: false) refuses keys of small order and numbers
+  // written in more than one way, but it checks the equation multiplied by 8,
+  // which lets through an R with a small-order part added. OpenSSL, on the
+  // Python side, computes R and compares the bytes. This does both, so the two
+  // accept exactly the same signatures (audit of 28 Dec 2026, bug 44).
+  function validSignature(value, message, publicKey) {
+    if (publicKey.length !== 32 || value.length !== 64) { return false; }
+    try {
+      if (!noble.ed25519.verify(value, message, publicKey, { zip215: false })) { return false; }
+      var Point = noble.ed25519.Point;
+      var r = value.slice(0, 32);
+      var k = littleEndian(noble.sha512(concat(concat(r, publicKey), message))) % Point.Fn.ORDER;
+      var expected = Point.BASE.multiplyUnsafe(littleEndian(value.slice(32)))
+        .subtract(Point.fromBytes(publicKey).multiplyUnsafe(k));
+      return toHex(expected.toBytes()) === toHex(r);
+    } catch (e) { return false; }
+  }
+
+  // [level, sentence] for what the laboratory said about its own copy.
+  function contentResult(exhibit) {
+    var check = exhibit.content_check;
+    var intact = field(check, 'intact');
+    var reason = field(check, 'reason') || '';
+    var computed = field(check, 'computed_sha256');
+    if (intact === null) {
+      return ['info', 'the laboratory could NOT check its stored copy when it made this package' +
+        (reason ? ' (' + reason + ')' : '') + '. That does not mean the copy was altered, ' +
+        'and it does not mean it was not. Hash your own copy to check it.'];
+    }
+    if (intact) {
+      if (computed !== null && computed !== exhibit.sha256) {
+        return ['fail', 'the package says the stored file matched, but the digest it gives is ' +
+          'not the sealed SHA-256'];
+      }
+      return ['info', 'the laboratory re-hashed the stored file at export and it matched. This is ' +
+        "the laboratory's statement; hash your own copy to check it yourself."];
+    }
+    if (computed !== null) {
+      return ['fail', 'the stored file did NOT match its sealed hash when the package was made'];
+    }
+    if (reason) {
+      return ['fail', 'the stored file failed its check when the package was made: ' + reason];
+    }
+    return ['fail', 'the laboratory did not confirm its stored copy when the package was made. ' +
+      'Packages made before 29 December 2026 said this both when the copy failed the ' +
+      'check and when it could not be checked; ask the laboratory which it was'];
+  }
+
   /*
    * Verify a package. Returns { ok, checks, fingerprint, manifest }.
    * `checks` is [{ id, level: 'pass'|'fail'|'info', text }]. A package whose
-   * signature does not verify returns no manifest: its contents are not shown
-   * as though they could be trusted.
+   * signature does not verify, or whose signed contents do not have the expected
+   * shape, returns no manifest: its contents are not shown as though they could
+   * be trusted. It never throws: a package that broke the checks used to leave
+   * the previous package's verdict on the page (bug 8).
    */
   function verifyPackage(text, expectedFingerprint) {
+    try { return verify(text, expectedFingerprint); }
+    catch (e) {
+      return { ok: false, fingerprint: null, manifest: null, checks: [{
+        id: 'envelope', level: 'fail', text: 'this package is malformed and could not be checked' }] };
+    }
+  }
+
+  function verify(text, expectedFingerprint) {
     var checks = [];
     function add(id, level, message) { checks.push({ id: id, level: level, text: message }); }
     var result = { ok: false, checks: checks, fingerprint: null, manifest: null };
 
-    var envelope;
-    try { envelope = JSON.parse(text); }
-    catch (e) { add('envelope', 'fail', 'not valid JSON'); return result; }
-    if (!envelope || typeof envelope !== 'object' || envelope.format !== FORMAT) {
+    var read = readJson(text);
+    if (read.refused) { add('envelope', 'fail', read.refused); return result; }
+    var envelope = read.value;
+    var stated = isObject(envelope) ? field(envelope, 'format') : null;
+    if (newer(stated, FORMAT)) { add('newer', 'fail', newerText(stated, FORMAT)); return result; }
+    if (stated !== FORMAT) {
       add('envelope', 'fail', 'not a ' + FORMAT + ' file');
       return result;
     }
     add('envelope', 'pass', 'format ' + FORMAT);
 
-    var sig = envelope.signature || {};
-    var manifestJson = envelope.manifest_json;
-    var publicKey = fromBase64(sig.public_key);
-    var value = fromBase64(sig.value);
-    if (!publicKey || !value) {
-      add('signature', 'fail', 'the signature or public key is not valid base64');
+    var sig = field(envelope, 'signature');
+    var manifestJson = field(envelope, 'manifest_json');
+    if (!isObject(sig) || field(sig, 'algorithm') !== 'ed25519' || typeof manifestJson !== 'string') {
+      add('signature', 'fail', 'unsupported or missing signature');
       return result;
     }
-    if (sig.algorithm !== 'ed25519' || typeof manifestJson !== 'string') {
-      add('signature', 'fail', 'unsupported or missing signature');
+    var publicKey = fromBase64(field(sig, 'public_key'));
+    var value = fromBase64(field(sig, 'value'));
+    if (!publicKey || !value) {
+      add('signature', 'fail', 'the signature or public key is not valid base64');
       return result;
     }
 
     var fingerprint = toHex(noble.sha256(publicKey));
     result.fingerprint = fingerprint;
 
-    var valid = false;
-    try {
-      // zip215:false asks for strict RFC 8032 verification. noble's default is
-      // the more permissive ZIP215 rule set; Python's OpenSSL is the strict one.
-      valid = publicKey.length === 32 && value.length === 64 &&
-        noble.ed25519.verify(value, concat(utf8(CONTEXT), utf8(manifestJson)), publicKey,
-                             { zip215: false });
-    } catch (e) { valid = false; }
-    if (!valid) {
+    if (!validSignature(value, concat(utf8(CONTEXT), utf8(manifestJson)), publicKey)) {
       add('signature', 'fail',
         'the signature does not match the manifest: the file has been altered since it ' +
         'was signed, or was not signed by this key');
@@ -180,7 +379,8 @@
     }
     add('signature', 'pass', 'the manifest is exactly as it was signed');
 
-    if (sig.key_fingerprint && sig.key_fingerprint !== fingerprint) {
+    var written = field(sig, 'key_fingerprint');
+    if (written !== null && written !== '' && written !== fingerprint) {
       add('fingerprint', 'fail',
         'the fingerprint written in the file is not the fingerprint of its key');
     } else if (expectedFingerprint) {
@@ -196,37 +396,47 @@
         "the laboratory's. Compare the fingerprint with one you obtained separately.");
     }
 
-    var manifest;
-    try { manifest = JSON.parse(manifestJson); }
-    catch (e) { add('manifest', 'fail', 'the signed manifest is not valid JSON'); return result; }
-    if (manifest.schema !== MANIFEST_SCHEMA) {
-      add('manifest', 'fail', 'unsupported manifest schema ' + JSON.stringify(manifest.schema));
+    read = readJson(manifestJson);
+    if (read.refused) {
+      add('manifest', 'fail', 'the signed manifest cannot be read: ' + read.refused);
+      return result;
+    }
+    var manifest = read.value;
+    var schema = isObject(manifest) ? field(manifest, 'schema') : null;
+    if (newer(schema, MANIFEST_SCHEMA)) {
+      add('newer', 'fail', newerText(schema, MANIFEST_SCHEMA));
+      return result;
+    }
+    if (schema !== MANIFEST_SCHEMA) {
+      add('manifest', 'fail', 'the signed manifest is not a ' + MANIFEST_SCHEMA);
+      return result;
+    }
+    var problem = shapeProblem(manifest, MANIFEST, '');
+    if (!problem && !manifest.exhibits.length) { problem = 'it describes no exhibit'; }
+    if (problem) {
+      add('manifest', 'fail', 'the signed manifest is malformed: ' + problem);
       return result;
     }
     result.manifest = manifest;
 
-    (manifest.exhibits || []).forEach(function (exhibit) {
+    manifest.exhibits.forEach(function (exhibit) {
       var number = exhibit.exhibit_number || '?';
-      var problems = chainProblems(exhibit.evidence_id, exhibit.custody || {});
+      var problems = chainProblems(exhibit.evidence_id, exhibit.custody);
       if (problems.length) {
         problems.forEach(function (p) { add('chain:' + number, 'fail', number + ': ' + p); });
       } else {
         add('chain:' + number, 'pass', number + ': custody chain intact (' +
           exhibit.custody.event_count + ' entries, every hash recomputed)');
       }
-      if (!HEX64.test(String(exhibit.sha256))) {
+      clockProblems(exhibit.custody).forEach(function (note) {
+        add('clock:' + number, 'info', number + ': ' + note);
+      });
+      if (!HEX64.test(exhibit.sha256)) {
         add('hash:' + number, 'fail', number + ': sha256 is not a SHA-256 digest');
       }
-      var check = exhibit.content_check || {};
-      if (check.intact) {
-        add('content:' + number, 'info', number + ': the laboratory re-hashed the stored file ' +
-          'at export and it matched. This is the laboratory\'s statement; hash your own copy ' +
-          'to check it yourself.');
-      } else {
-        add('content:' + number, 'fail', number + ': the stored file did NOT match its sealed ' +
-          'hash when the package was made');
-      }
-      (exhibit.certificates || []).forEach(function (cert) {
+      var content = contentResult(exhibit);
+      add('content:' + number, content[0], number + ': ' + content[1]);
+      exhibit.certificates.forEach(function (cert) {
         if (cert.certified_sha256 !== exhibit.sha256) {
           add('certificate:' + cert.reference, 'fail', 'certificate ' + cert.reference +
             ' certifies a different hash from the exhibit it is filed against');

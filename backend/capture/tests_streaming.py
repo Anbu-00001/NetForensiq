@@ -26,9 +26,10 @@ order than the margin must be recognised rather than quietly mis-analysed.
 import os
 import tempfile
 from pathlib import Path
-from unittest import mock
+from unittest import mock, skipUnless
 
 from django.core.management import call_command
+from django.db import connection
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -442,6 +443,7 @@ class RulesDoNotHoldTheWriteLockTests(TestCase):
 class ImportLauncherTests(TestCase):
     """The parent/child split, without pretending a subprocess ran."""
 
+    @skipUnless(connection.vendor == 'sqlite', 'about the in-memory SQLite database')
     def test_an_in_memory_database_is_never_handed_to_a_child(self):
         """
         A child process cannot reach an in-memory SQLite database. The first

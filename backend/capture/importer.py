@@ -153,7 +153,9 @@ def progress_of(session):
     waiting on it, so the distinction is drawn here rather than left to the
     reader.
     """
-    updated = session.progress_updated_at
+    # An import that died before its first report has no progress to be old, so
+    # its age counts from when it was started.
+    updated = session.progress_updated_at or session.started_at
     running = session.state == CaptureSession.State.RUNNING
     age = (timezone.now() - updated).total_seconds() if updated else None
     stale = bool(running and age is not None and age > STALE_AFTER_SECONDS)
@@ -176,7 +178,7 @@ def progress_of(session):
         # Named for what it is. The figure behind it is an estimate that can
         # lag the true position — see service._Progress._read_estimate.
         'percent_estimate': percent,
-        'updated_at': updated,
+        'updated_at': session.progress_updated_at,
         'seconds_since_update': round(age, 1) if age is not None else None,
         'stale': stale,
         'error_message': session.error_message,

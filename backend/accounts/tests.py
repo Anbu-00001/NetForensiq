@@ -206,7 +206,10 @@ class AuditTaxonomyTests(TestCase):
         user.save()
 
         entry = AuditLog.objects.get(action=AuditLog.Action.APPROVE_USER)
-        self.assertEqual(entry.user, user)
+        # The account is named as the subject. Nobody is named as having acted,
+        # because a bare save() does not say who did (audit, bug 43).
+        self.assertEqual(entry.username_attempted, 'pending')
+        self.assertIsNone(entry.user)
         self.assertIn('pending', entry.detail)
 
     def test_approval_is_recorded_once_not_on_every_later_save(self):

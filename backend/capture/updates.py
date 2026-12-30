@@ -275,7 +275,16 @@ def _switch_current(final):
     link = root / 'current'
     temporary = root / f'.current-{uuid.uuid4().hex}'
     os.symlink(final.name, temporary)
-    os.replace(temporary, link)
+    try:
+        os.replace(temporary, link)
+    except OSError as exc:
+        os.unlink(temporary)
+        if link.is_dir() and not link.is_symlink():
+            raise OSError(
+                exc.errno, f'{link} is a folder and has to be a link. A backup that was '
+                           f'restored by copying does this. Rename it and apply the '
+                           f'update again; nothing has been applied') from exc
+        raise
 
 
 def apply_bundle(text, *, actor='', now=None, allow_expired=False):
@@ -295,7 +304,8 @@ def apply_bundle(text, *, actor='', now=None, allow_expired=False):
     expired = bool(assessment.expires and now > assessment.expires)
 
     final = _stage_engine_data(items, parsed, assessment.sequence)
-    row = None
+    row = previous = None
+    switched = False
     scratch = Path(tempfile.mkdtemp(prefix='nf-update-', dir=_ensure(Path(settings.UPDATES_ROOT))))
     try:
         with transaction.atomic():
@@ -329,16 +339,42 @@ def apply_bundle(text, *, actor='', now=None, allow_expired=False):
                 except ValueError as exc:
                     # An empty parse, say. Everything above rolls back with it.
                     raise BundleRefused([('bad-feed', f'{item.meta["name"]}: {exc}')])
+
+            # Inside the transaction and last. Done after the commit, a switch
+            # that failed left the bundle recorded as applied with the old data
+            # in use, and applying it again was refused as a rollback.
+            if final is not None:
+                previous = _current_target()
+                switched = True
+                _switch_current(final)
     except BaseException:
+        if switched:
+            _restore_current(previous)
         if final is not None:
             shutil.rmtree(final, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    if final is not None:
-        _switch_current(final)
     return row
+
+
+def _current_target():
+    """The name `current` links to, or None."""
+    link = _engine_root() / 'current'
+    return os.readlink(link) if link.is_symlink() else None
+
+
+def _restore_current(previous):
+    """Undo a switch whose transaction did not commit."""
+    link = _engine_root() / 'current'
+    if _current_target() == previous:
+        return
+    if previous is None:
+        if link.is_symlink():
+            link.unlink()
+        return
+    _switch_current(_engine_root() / previous)
 
 
 def _ensure(path):

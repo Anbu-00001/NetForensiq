@@ -64,9 +64,9 @@ def _text(raw):
     return raw.decode('utf-8', errors='replace')
 
 
-def _lines(stream):
+def _numbered_lines(stream):
     """
-    CRLF-delimited lines from every recovered run.
+    (packet number, line) for each CRLF-delimited line of every recovered run.
 
     Each run is split on its own and the results are concatenated. Lines are
     never joined *across* a gap: splicing the tail of one run onto the head of
@@ -76,11 +76,23 @@ def _lines(stream):
 
     Reading only the first run — which this did originally — silently discarded
     every command after the first missing segment.
+
+    The packet number is that of the line's last byte: a line has been said once
+    all of it has. It is what puts the two directions in order.
     """
     lines = []
-    for _, data in stream.runs:
-        lines.extend(data.split(b'\r\n'))
+    for run, (_, data) in enumerate(stream.runs):
+        packets = stream.packet_of[run] if run < len(stream.packet_of) else []
+        position = 0
+        for line in data.split(b'\r\n'):
+            last = position + max(len(line) - 1, 0)
+            lines.append((packets[last] if last < len(packets) else 0, line))
+            position += len(line) + 2
     return lines
+
+
+def _lines(stream):
+    return [line for _, line in _numbered_lines(stream)]
 
 
 def protocol_for(port_a, port_b):
@@ -101,43 +113,96 @@ def protocol_for(port_a, port_b):
 
 # ── FTP ────────────────────────────────────────────────────────────────────
 
+FTP_TRANSFERS = ('RETR', 'STOR', 'STOU', 'APPE')
+
+
+def _ftp_outcomes(events):
+    """
+    Give each command the final reply it got, as `outcome` 'accepted', 'refused'
+    or 'unanswered'.
+
+    Replies come in the order of the commands (RFC 959 s.5.4). 1xx is "about to
+    start", not a result; 2xx and 3xx accept, 4xx and 5xx refuse. A reply with no
+    command waiting is the server's greeting.
+    """
+    waiting = []
+    for event in events:
+        if event['direction'] == 'client':
+            event['outcome'] = 'unanswered'
+            waiting.append(event)
+        elif event.pop('final') and waiting and event['code'][0] != '1':
+            command = waiting.pop(0)
+            command['outcome'] = 'accepted' if event['code'][0] in '23' else 'refused'
+            command['reply_code'] = event['code']
+
+
 def decode_ftp(c2s, s2c):
     """The control channel as an ordered exchange of commands and replies."""
-    events = []
-    for raw in _lines(c2s):
+    numbered = []
+    for packet, raw in _numbered_lines(c2s):
         match = FTP_COMMAND.match(raw.strip())
         if not match:
             continue
         verb = match.group(1).upper().decode('ascii', 'replace')
         argument = match.group(2)
-        events.append({
+        numbered.append((packet, {
             'direction': 'client',
             'command': verb,
             'argument': _text(argument),
             # PASS carries a password in the clear. Kept, flagged, and left to
             # the caller to mask.
             'sensitive': verb in FTP_CREDENTIAL_COMMANDS,
-        })
-    for raw in _lines(s2c):
+        }))
+    for packet, raw in _numbered_lines(s2c):
         match = FTP_RESPONSE.match(raw.strip())
         if not match:
             continue
-        events.append({
+        numbered.append((packet, {
             'direction': 'server',
             'code': match.group(1).decode('ascii'),
             'text': _text(match.group(3)),
             'sensitive': False,
-        })
+            # "230-" opens a reply of several lines; "230 " closes it.
+            'final': match.group(2) == b' ',
+        }))
+    events = [event for _, event in sorted(numbered, key=lambda item: item[0])]
+    _ftp_outcomes(events)
 
-    transferred = [e['argument'] for e in events
-                   if e.get('command') in ('RETR', 'STOR', 'STOU', 'APPE')]
-    users = [e['argument'] for e in events if e.get('command') == 'USER']
+    # A login succeeds with 230 or 232, given to USER when no password is asked
+    # for and otherwise to PASS (or ACCT), for the USER named last.
+    accounts = {'accepted': [], 'refused': [], 'unanswered': []}
+    files = {'accepted': [], 'refused': [], 'unanswered': []}
+    user, settled = None, True
+    for event in events:
+        verb = event.get('command')
+        if verb == 'USER':
+            if not settled:
+                accounts['unanswered'].append(user)
+            user, settled = event['argument'], False
+        if verb in ('USER', 'PASS', 'ACCT') and user is not None and not settled:
+            if event.get('reply_code') in ('230', '232'):
+                accounts['accepted'].append(user)
+                settled = True
+            elif event['outcome'] == 'refused':
+                accounts['refused'].append(user)
+                settled = True
+        if verb in FTP_TRANSFERS:
+            files[event['outcome']].append(event['argument'])
+    if not settled:
+        accounts['unanswered'].append(user)
+
     return {
         'protocol': 'ftp',
         'events': events,
         # The summary an officer reads first: who logged in, and what moved.
-        'accounts_used': users,
-        'files_transferred': transferred,
+        # Only what the server confirmed. A refused login used to be listed as
+        # an account used, and a refused download as a file transferred.
+        'accounts_used': accounts['accepted'],
+        'accounts_refused': accounts['refused'],
+        'accounts_unconfirmed': accounts['unanswered'],
+        'files_transferred': files['accepted'],
+        'files_refused': files['refused'],
+        'files_unconfirmed': files['unanswered'],
         'credentials_in_the_clear': any(e.get('sensitive') for e in events),
         # The data connection is a separate TCP conversation on another port.
         # Saying so prevents the reasonable but wrong conclusion that a
@@ -210,58 +275,115 @@ def decode_smtp(c2s, s2c):
 
 # ── HTTP ───────────────────────────────────────────────────────────────────
 
-def _split_head(stream):
-    # The first run only, deliberately: an HTTP header block starts at offset
-    # zero, so if it is not in the first run it was not captured. Stitching
-    # later runs on would look for headers in the middle of a body.
-    if not stream.runs:
-        return b'', b''
-    data = stream.runs[0][1]
-    head, sep, body = data.partition(b'\r\n\r\n')
-    return head, body if sep else b''
+HTTP_REQUEST_LINE = re.compile(
+    rb'^(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|TRACE|CONNECT) \S+ HTTP/\d\.\d\r$', re.M)
+HTTP_STATUS_LINE = re.compile(rb'^HTTP/\d\.\d \d{3}(?: .*)?\r$', re.M)
+
+# How many exchanges on one connection are shown in full. The rest are counted.
+MAX_EXCHANGES = 100
 
 
-def decode_http(c2s, s2c):
-    """One request and one response. Pipelined or keep-alive reuse shows as such."""
-    request_head, request_body = _split_head(c2s)
-    response_head, response_body = _split_head(s2c)
+def _head(raw):
+    lines = raw.split(b'\r\n')
+    fields = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(b':')
+        if sep:
+            fields[_text(name).strip()] = _text(value).strip()
+    return lines[0].strip(), fields
 
-    def parse(head):
-        lines = head.split(b'\r\n')
-        first = lines[0] if lines else b''
-        fields = {}
-        for line in lines[1:]:
-            name, sep, value = line.partition(b':')
-            if sep:
-                fields[_text(name).strip()] = _text(value).strip()
-        return first, fields
 
-    request_line, request_headers = parse(request_head)
-    status_line, response_headers = parse(response_head)
+def _field(fields, wanted):
+    return next((v for k, v in fields.items() if k.lower() == wanted), '')
 
-    request = {}
-    match = HTTP_REQUEST.match(request_line.strip())
+
+def _chunked_end(data, position):
+    """Where a chunked body ends, or the end of the data if it is not all there."""
+    while True:
+        line_end = data.find(b'\r\n', position)
+        if line_end < 0:
+            return len(data)
+        try:
+            size = int(data[position:line_end].split(b';')[0].strip(), 16)
+        except ValueError:
+            return len(data)
+        if size == 0:
+            trailer = data.find(b'\r\n\r\n', line_end)
+            return trailer + 4 if trailer >= 0 else len(data)
+        position = line_end + 2 + size + 2
+        if position >= len(data):
+            return len(data)
+
+
+def _http_messages(stream, first_line, is_response=False, methods=()):
+    """
+    Every message in one direction, as (packet number, first line, fields, body).
+
+    A connection carries many exchanges, and only the first was read until 29
+    Dec 2026: a later request, password included, was left out without a word
+    (audit, bug 25). Each body is stepped over by its own framing
+    (RFC 9112 s.6.3), so what looks like a header inside a body is not taken
+    for one. After a gap the next first line found starts again.
+    """
+    messages = []
+    for run, (_, data) in enumerate(stream.runs):
+        packets = stream.packet_of[run] if run < len(stream.packet_of) else []
+        position = 0
+        while True:
+            found = first_line.search(data, position)
+            if not found:
+                break
+            start = found.start()
+            head_end = data.find(b'\r\n\r\n', start)
+            whole = head_end >= 0
+            line, fields = _head(data[start:head_end if whole else len(data)])
+            body_start = head_end + 4 if whole else len(data)
+
+            status = int(line.split()[1]) if is_response else 0
+            answered = methods[len(messages)] if len(messages) < len(methods) else ''
+            length = _field(fields, 'content-length')
+            if is_response and (status < 200 or status in (204, 304) or answered == 'HEAD'):
+                end = body_start
+            elif 'chunked' in _field(fields, 'transfer-encoding').lower():
+                end = _chunked_end(data, body_start)
+            elif length.isdigit():
+                end = min(len(data), body_start + int(length))
+            else:
+                # A response without a length runs until the connection closes; a
+                # request without one has no body.
+                end = len(data) if is_response else body_start
+            if not (is_response and 100 <= status < 200 and status != 101):
+                messages.append((packets[start] if start < len(packets) else 0,
+                                 line, fields, data[body_start:end]))
+            position = max(end, start + 1)
+    return messages
+
+
+def _exchange(request, response):
+    """One request and its response, either of which may not have been captured."""
+    _, request_line, request_headers, request_body = request or (0, b'', {}, b'')
+    _, status_line, response_headers, response_body = response or (0, b'', {}, b'')
+
+    shown = {}
+    match = HTTP_REQUEST.match(request_line)
     if match:
-        request = {
+        shown = {
             'method': match.group(1).decode(),
             'target': _text(match.group(2)),
             'version': match.group(3).decode(),
         }
-
-    response = {}
-    match = HTTP_RESPONSE.match(status_line.strip())
+    answer = {}
+    match = HTTP_RESPONSE.match(status_line)
     if match:
-        response = {
+        answer = {
             'version': match.group(1).decode(),
             'status': int(match.group(2)),
             'reason': _text(match.group(3) or b''),
         }
-
     return {
-        'protocol': 'http',
-        'request': request,
+        'request': shown,
         'request_headers': request_headers,
-        'response': response,
+        'response': answer,
         'response_headers': response_headers,
         'request_body_bytes': len(request_body),
         'response_body_bytes': len(response_body),
@@ -269,9 +391,49 @@ def decode_http(c2s, s2c):
         'response_body_truncated': len(response_body) > MAX_BODY_PREVIEW,
         # Basic auth is base64, not encryption, and it is worth calling out by
         # name because it looks like ciphertext to a reader skimming headers.
-        'credentials_in_the_clear': any(
-            name.lower() == 'authorization' for name in request_headers
-        ),
+        'credentials_in_the_clear': bool(_field(request_headers, 'authorization')),
+    }
+
+
+def _pair(requests, responses, whole):
+    """
+    Match responses to requests: in order when nothing is missing, as HTTP/1.1
+    requires; otherwise each response goes to the last request sent before it.
+    """
+    if whole:
+        count = max(len(requests), len(responses))
+        return [(requests[i] if i < len(requests) else None,
+                 responses[i] if i < len(responses) else None) for i in range(count)]
+    pairs = [[request, None] for request in requests]
+    orphans = []
+    for response in responses:
+        before = [pair for pair in pairs if pair[0][0] <= response[0]]
+        if before and before[-1][1] is None:
+            before[-1][1] = response
+        else:
+            orphans.append([None, response])
+    return sorted(pairs + orphans, key=lambda pair: (pair[0] or pair[1])[0])
+
+
+def decode_http(c2s, s2c):
+    """
+    Every exchange on the connection. The first is also given at the top level,
+    where it always was.
+    """
+    requests = _http_messages(c2s, HTTP_REQUEST_LINE)
+    methods = [line.split()[0].decode() for _, line, _, _ in requests]
+    responses = _http_messages(s2c, HTTP_STATUS_LINE, is_response=True, methods=methods)
+    whole = not (c2s.gaps or s2c.gaps or c2s.started_mid_stream or s2c.started_mid_stream)
+    exchanges = [_exchange(*pair) for pair in _pair(requests, responses, whole)]
+    first = exchanges[0] if exchanges else _exchange(None, None)
+    return {
+        'protocol': 'http',
+        **first,
+        'exchanges': exchanges[:MAX_EXCHANGES],
+        'exchange_count': len(exchanges),
+        'exchanges_not_shown': max(0, len(exchanges) - MAX_EXCHANGES),
+        # Of any request, not only the first.
+        'credentials_in_the_clear': any(e['credentials_in_the_clear'] for e in exchanges),
     }
 
 

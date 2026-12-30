@@ -22,7 +22,10 @@ class SignInUsernameThrottle(SimpleRateThrottle):
     scope = 'login_user'
 
     def get_cache_key(self, request, view):
-        username = str(request.data.get('username', '') or '').strip().lower()
+        # A body that is not an object has no username to count against; the view
+        # answers it with 400.
+        data = request.data if hasattr(request.data, 'get') else {}
+        username = str(data.get('username', '') or '').strip().lower()
         if not username:
             return None
         # Hashed so that any text a client sends makes a safe cache key.

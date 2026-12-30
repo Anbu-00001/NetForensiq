@@ -197,6 +197,16 @@ class ScenarioTests(TestCase):
         self.assertEqual(len(reconstruct(self.session, min_findings=1)['hosts']), 2)
         self.assertEqual(len(reconstruct(self.session, min_findings=2)['hosts']), 1)
 
+    def test_a_host_left_out_by_the_bar_is_counted(self):
+        # "No host carries a finding" was the sentence shown for a capture that
+        # held one (audit of 28 Dec 2026, bug 31).
+        self.assertEqual(reconstruct(self.session, min_findings=1)['hosts_below_minimum'], 0)
+        story = reconstruct(self.session, min_findings=50)
+        self.assertEqual(story['hosts'], [])
+        self.assertEqual(story['min_findings'], 50)
+        self.assertEqual(story['hosts_below_minimum'],
+                         len(reconstruct(self.session, min_findings=1)['hosts']))
+
     # ── the port-scan branch, which is genuinely bimodal ─────────────────────
 
     def test_an_inside_scan_is_discovery_and_an_outside_scan_is_reconnaissance(self):

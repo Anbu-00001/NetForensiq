@@ -8,12 +8,16 @@ from rest_framework import generics, status, serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework_simplejwt.views import TokenObtainPairView
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from rest_framework_simplejwt.serializers import (
+    TokenObtainPairSerializer, TokenRefreshSerializer,
+)
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework.exceptions import AuthenticationFailed, ValidationError
 from rest_framework_simplejwt.exceptions import InvalidToken
+
+from netforensiq_backend.request_data import body, text
 
 from .serializers import RegisterSerializer, UserSerializer
 
@@ -63,7 +67,7 @@ def _attempted_username(request):
     the attempt is where it came from.
     """
     try:
-        return (request.data.get('username') or '')[:150]
+        return str(request.data.get('username') or '').replace('\x00', '')[:150]
     except Exception:
         return ''
 
@@ -110,8 +114,10 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         super().throttled(request, wait)
 
     def post(self, request, *args, **kwargs):
-        username = request.data.get('username', '')
+        body(request)
+        username = _attempted_username(request)
         try:
+            text(request.data, 'username')
             response = super().post(request, *args, **kwargs)
         except (AuthenticationFailed, InvalidToken, TokenError, ValidationError):
             # The counter is on the account, not on the request, so it survives
@@ -171,6 +177,31 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         return response
 
 
+class ApprovedTokenRefreshSerializer(TokenRefreshSerializer):
+    """
+    Refreshes only for an account that may still sign in.
+
+    A refresh used to look at the token alone, so an officer whose approval was
+    withdrawn kept working for as long as the browser stayed open (audit of 28
+    Dec 2026, bug 42). Checked before the token is rotated.
+    """
+
+    def validate(self, attrs):
+        token = self.token_class(attrs['refresh'])
+        user = User.objects.filter(pk=token.get('user_id')).first()
+        if user is None or not user.is_active or not (user.is_approved or user.is_superuser):
+            raise AuthenticationFailed('This account may no longer sign in.')
+        return super().validate(attrs)
+
+
+class ApprovedTokenRefreshView(TokenRefreshView):
+    serializer_class = ApprovedTokenRefreshSerializer
+    # Its own allowance. It shared the anonymous one with every public page, so
+    # a busy office behind one address could use it up and be signed out.
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'token_refresh'
+
+
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -194,8 +225,9 @@ class ApprovalStatusView(APIView):
     throttle_scope = 'approval_status'
 
     def post(self, request):
-        username = request.data.get('username', '').strip()
-        badge_id = request.data.get('badge_id', '').strip()
+        data = body(request)
+        username = text(data, 'username')
+        badge_id = text(data, 'badge_id')
 
         if not username or not badge_id:
             return Response(
@@ -247,7 +279,7 @@ class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        refresh = request.data.get('refresh')
+        refresh = text(body(request), 'refresh')
         blacklisted = False
 
         if refresh:
@@ -325,8 +357,9 @@ class PendingAccountsView(APIView):
         })
 
     def post(self, request):
-        username = (request.data.get('username') or '').strip()
-        decision = (request.data.get('decision') or '').strip()
+        data = body(request)
+        username = text(data, 'username')
+        decision = text(data, 'decision')
 
         if decision not in ('approve', 'reject'):
             return Response(
@@ -351,16 +384,20 @@ class PendingAccountsView(APIView):
 
         if decision == 'approve':
             account.is_approved = True
+            # An application rejected earlier was deactivated; approving it has
+            # to undo that, or the officer is "approved" and cannot sign in.
+            account.is_active = True
             account.approved_by = request.user
             account.approved_at = timezone.now()
-            account.save(update_fields=['is_approved', 'approved_by', 'approved_at'])
+            account.save(update_fields=['is_approved', 'is_active', 'approved_by',
+                                        'approved_at'])
         else:
             # Rejection deactivates rather than deletes: the application, and
             # the decision on it, are part of the record.
             account.is_active = False
             account.save(update_fields=['is_active'])
             log_action(
-                request, AuditLog.Action.APPROVE_USER, user=request.user,
+                request, AuditLog.Action.REJECT_USER, user=request.user,
                 username_attempted=account.username,
                 detail=f'Application from {account.username} rejected',
             )

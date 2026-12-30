@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone as dt_timezone
 
 from scapy.layers.inet import IP, TCP, UDP, ICMP
@@ -116,6 +117,49 @@ def flow_key(src_ip, dst_ip, src_port, dst_port, protocol):
 
 
 
+# How much of a client's opening is held while its ClientHello is incomplete.
+# Our own bounds: a hello with two post-quantum key shares is under 4 KB.
+HELLO_MAX_SEGMENTS = 12
+HELLO_MAX_BYTES = 16 * 1024
+
+
+def client_hello_stream(segments):
+    """The contiguous bytes that begin with a TLS handshake record, or b''."""
+    for start, first in segments.items():
+        if first[:2] != b'\x16\x03':
+            continue
+        stream, following = first, (start + len(first)) % 2 ** 32
+        while following in segments and segments[following]:
+            part = segments[following]
+            stream += part
+            following = (following + len(part)) % 2 ** 32
+        return stream
+    return b''
+
+
+def printable(text, limit):
+    """
+    Captured text as it can be stored: NUL written out as \\x00, cut to `limit`.
+
+    PostgreSQL refuses a NUL in text, so one crafted name in one packet ended
+    the import of the whole capture (audit of 28 Dec 2026, bug 12). It is
+    written out rather than dropped, because a NUL in a host name is itself
+    something an examiner wants to see.
+    """
+    return text.replace('\x00', '\\x00')[:limit]
+
+
+def joined_addresses(addresses, limit):
+    """As many whole addresses as fit; a cut one would be a different address."""
+    text = ''
+    for address in addresses:
+        longer = f'{text}, {address}' if text else address
+        if len(longer) > limit:
+            break
+        text = longer
+    return text
+
+
 class _NoLock:
     """A lock-shaped object that does nothing, for the single-threaded path."""
 
@@ -179,6 +223,10 @@ class FlowAggregator:
         # past their timeout, and the equivalence test checks this figure
         # against that margin instead of trusting that captures are ordered.
         self.max_reordering = 0.0
+        # Frames that carry no conversation, by reason, and packets recorded
+        # shorter than they were on the wire. See capfile.coverage.
+        self.skipped = Counter()
+        self.cut_to_length = 0
 
     # ── ingestion ────────────────────────────────────────────────────────
 
@@ -193,7 +241,8 @@ class FlowAggregator:
         with self._lock:
             self._process(pkt)
 
-    def process_frame(self, data, timestamp, linktype=fastparse.DLT_ETHERNET):
+    def process_frame(self, data, timestamp, linktype=fastparse.DLT_ETHERNET,
+                      wire_length=None):
         """
         Ingest one captured frame straight from its bytes.
 
@@ -202,16 +251,27 @@ class FlowAggregator:
         which is where nearly all of the import time used to go — see the
         module docstring in `fastparse.py` for the measurements.
 
-        Frames it cannot read return None and are skipped, exactly as the
-        scapy path skips a packet with no IP layer. Callers that need the
-        general dissector for an unusual link type check `fastparse.supports`
-        first and fall back.
+        Frames it cannot read are skipped, exactly as the scapy path skips a
+        packet with no IP layer, and counted in `skipped` by reason. Callers
+        that need the general dissector for an unusual link type check
+        `fastparse.supports` first and fall back.
+
+        `wire_length` is the packet's length on the network. A capture set to
+        keep only the first bytes of each packet records less, and volumes
+        measured from the recorded bytes understated such a capture many times
+        over (field audit, F-18).
         """
         parsed = fastparse.parse(data, linktype)
         if parsed is None:
+            self.skipped[fastparse.why_unread(data, linktype)] += 1
             return
+        if wire_length is None:
+            wire_length = len(data)
+        elif wire_length > len(data):
+            self.cut_to_length += 1
 
-        src_ip, dst_ip, protocol, sport, dport, raw_flags, payload, data_len = parsed
+        (src_ip, dst_ip, protocol, sport, dport, raw_flags, payload, data_len,
+         seq) = parsed
 
         if protocol == 'TCP':
             flags = self._decode_tcp_flags(raw_flags)
@@ -227,7 +287,7 @@ class FlowAggregator:
 
         with self._lock:
             self._ingest(src_ip, dst_ip, protocol, sport, dport, flags,
-                         payload, len(data), timestamp, None, data_len)
+                         payload, wire_length, timestamp, None, data_len, seq)
 
     def _process(self, pkt):
         # Each `X in pkt` / `pkt[X]` pair walks the layer chain, and this
@@ -237,6 +297,7 @@ class FlowAggregator:
         # and the resolved layer is passed down rather than re-fetched.
         ip_layer = pkt.getlayer(IP) or pkt.getlayer(IPv6)
         if ip_layer is None:
+            self.skipped[self._name_of(pkt)] += 1
             return
 
         protocol, sport, dport, flags, transport = self._classify(pkt)
@@ -248,11 +309,21 @@ class FlowAggregator:
         data_len = len(payload) - (len(padding) if padding is not None else 0)
         self._ingest(
             ip_layer.src, ip_layer.dst, protocol, sport, dport, flags,
-            payload, len(pkt), packet_timestamp(pkt), pkt, max(0, data_len),
+            payload, max(len(pkt), getattr(pkt, 'wirelen', None) or 0),
+            packet_timestamp(pkt), pkt, max(0, data_len),
+            int(transport.seq) if protocol == 'TCP' else 0,
         )
 
+    @staticmethod
+    def _name_of(pkt):
+        """What a packet without an IP layer is, for the count of those."""
+        kind = getattr(pkt, 'type', None)
+        if isinstance(kind, int):
+            return fastparse.ethertype_name(kind)
+        return pkt.name if isinstance(getattr(pkt, 'name', None), str) else 'unidentified'
+
     def _ingest(self, src_ip, dst_ip, protocol, sport, dport, flags, payload,
-                pkt_len, now, scapy_pkt, data_len=None):
+                pkt_len, now, scapy_pkt, data_len=None, seq=0):
         """
         Fold one packet into the flow table.
 
@@ -282,7 +353,7 @@ class FlowAggregator:
         is_syn = (protocol == 'TCP' and 'S' in flags and 'A' not in flags)
 
         f = self.flows.get(key)
-        if f is not None and self._starts_new_flow(f, protocol, now, is_syn):
+        if f is not None and self._starts_new_flow(f, protocol, now, is_syn, seq, src_ip, sport):
             self.completed.append(f)
             del self.flows[key]
             f = None
@@ -298,6 +369,7 @@ class FlowAggregator:
             f['initiator_ip'] = src_ip
             f['initiator_port'] = sport
             f['initiator_confirmed'] = True
+            f['syn_seq'] = seq
 
         f['last_seen'] = max(f['last_seen'], now)
         f['first_seen'] = min(f['first_seen'], now)
@@ -305,6 +377,8 @@ class FlowAggregator:
 
         outbound = (src_ip == f['initiator_ip'] and sport == f['initiator_port'])
         if outbound:
+            if 'A' in flags and 'R' not in flags:
+                f['initiator_acked'] = True
             f['packets_sent'] += 1
             f['bytes_sent'] += pkt_len
             # Callback periodicity is a property of the *outbound* leg only.
@@ -362,7 +436,10 @@ class FlowAggregator:
                 self._process_dns(dns, f, src_ip, dst_ip, now)
 
         if protocol == 'TCP' and payload:
-            self._process_app_layer(payload, f, dport)
+            # Trimmed to the IP length: Ethernet pads short frames, and padding
+            # in the middle of a reassembled handshake would corrupt it.
+            self._process_app_layer(
+                payload if data_len is None else payload[:data_len], f, dport, seq)
 
     def _classify(self, pkt):
         """
@@ -389,7 +466,7 @@ class FlowAggregator:
             return 'ICMP', 0, (int(icmp.type) * 256) + int(icmp.code), '', icmp
         return 'OTHER', 0, 0, '', None
 
-    def _starts_new_flow(self, f, protocol, now, is_syn):
+    def _starts_new_flow(self, f, protocol, now, is_syn, seq=0, src_ip='', sport=0):
         """
         Whether this packet begins a new conversation on an existing 5-tuple.
 
@@ -397,7 +474,11 @@ class FlowAggregator:
 
         * **A fresh SYN.** A TCP SYN without ACK on a tuple that already
           carries traffic is a new connection by definition — the client
-          reused the ephemeral port. This is exact, not heuristic.
+          reused the ephemeral port. This is exact, not heuristic. The same
+          SYN sent again is not one: a retransmission repeats the sequence
+          number (RFC 9293 s.3.8.1), and counting each as a connection turned
+          the operating system's retry timer into a beacon (audit of 28 Dec
+          2026, bug 26).
         * **Idle gap.** For everything else (UDP, ICMP, captures that begin
           mid-stream and never show a SYN), a silence longer than the
           protocol's inactivity timeout ends the flow, as Zeek does.
@@ -406,7 +487,13 @@ class FlowAggregator:
         a negative gap must never split a flow.
         """
         if is_syn and (f['packets_sent'] + f['packets_received']) > 0:
-            return True
+            # Once the opener has acknowledged anything, the handshake is over and
+            # another SYN can only be a new connection.
+            repeated = (f['syn_seq'] == seq and not f['initiator_acked']
+                        and f['initiator_ip'] == src_ip
+                        and f['initiator_port'] == sport)
+            if not repeated:
+                return True
 
         timeout = IDLE_TIMEOUT_SECONDS.get(protocol, DEFAULT_IDLE_TIMEOUT)
         return (now - f['last_seen']) > timeout
@@ -429,6 +516,13 @@ class FlowAggregator:
             'timestamps_out': [],
             'entropy_samples': [],
             'tcp_flags': set(),
+            # The sequence number of the SYN that opened it, None until one is seen.
+            'syn_seq': None,
+            # Whether the opener ever sent an ACK, which is what completes a
+            # handshake; the server's RST/ACK to a refused probe does not.
+            'initiator_acked': False,
+            # The client's first segments, until its ClientHello is complete.
+            'hello_segments': None,
             'dst_ports': set(),
             'dns_query_count': 0,
             'longest_dns_label': 0,
@@ -525,8 +619,8 @@ class FlowAggregator:
         self.dns_records.append({
             '_answer_key': (src_ip, int(dns.id), qname.rstrip('.').lower()),
             'src_ip': src_ip,
-            'query_name': qname.rstrip('.')[:512],
-            'query_type': qtype[:12],
+            'query_name': printable(qname.rstrip('.'), 512),
+            'query_type': printable(qtype, 12),
             'subdomain_length': feats['subdomain_length'],
             'label_count': feats['label_count'],
             'query_entropy': feats['query_entropy'],
@@ -561,14 +655,14 @@ class FlowAggregator:
             if text not in addresses:
                 addresses.append(text)
 
-    def _process_app_layer(self, payload, f, dport):
+    def _process_app_layer(self, payload, f, dport, seq=0):
         # HTTP Host header
         if dport in (80, 8080) and not f['http_host']:
             try:
                 text = payload[:400].decode('utf-8', errors='ignore')
                 for line in text.split('\r\n'):
                     if line.lower().startswith('host:'):
-                        f['http_host'] = line.split(':', 1)[1].strip()[:255]
+                        f['http_host'] = printable(line.split(':', 1)[1].strip(), 255)
                         f['app_protocol'] = 'HTTP'
                         f['app_protocol_source'] = 'observed'
                         break
@@ -585,16 +679,41 @@ class FlowAggregator:
         # for. A capture where that matters can be re-run with the port list
         # widened; pretending otherwise would be the wrong trade to hide.
         elif dport == 443 and not f['ja4_fingerprint']:
-            ja4, ja4_raw, sni = fingerprint_payload(payload)
+            ja4, ja4_raw, sni = self._client_hello(payload, f, seq)
             if ja4:
                 f['ja4_fingerprint'] = ja4
                 f['ja4_raw'] = ja4_raw
                 f['app_protocol'] = 'TLS'
                 f['app_protocol_source'] = 'observed'
             if sni and not f['tls_sni']:
-                f['tls_sni'] = sni[:255]
+                f['tls_sni'] = printable(sni, 255)
                 f['app_protocol'] = 'TLS'
                 f['app_protocol_source'] = 'observed'
+
+    @staticmethod
+    def _client_hello(payload, f, seq):
+        """
+        (ja4, ja4_raw, server name) once the client's ClientHello is complete.
+
+        A hello with a post-quantum key share does not fit one packet, and until
+        29 Dec 2026 such a connection had no server name and no fingerprint
+        (audit, bug 30). The client's first segments are held, bounded by
+        HELLO_MAX_SEGMENTS and HELLO_MAX_BYTES, and joined by sequence number,
+        so segments that arrive out of order still make one hello.
+        """
+        found = fingerprint_payload(payload)
+        held = f['hello_segments']
+        if found[0] or held is False:           # False: held enough, not a hello
+            f['hello_segments'] = False
+            return found
+        if held is None:
+            held = f['hello_segments'] = {}
+        held.setdefault(seq, payload)
+        found = fingerprint_payload(client_hello_stream(held))
+        if found[0] or (len(held) >= HELLO_MAX_SEGMENTS
+                        or sum(map(len, held.values())) >= HELLO_MAX_BYTES):
+            f['hello_segments'] = False
+        return found
 
     # ── output ───────────────────────────────────────────────────────────
 
@@ -677,6 +796,47 @@ class FlowAggregator:
                    for f in [*self.completed, *self.flows.values()]]
         return results, self.dns_output()
 
+    def changes(self, seen):
+        """
+        What is new or different since the caller last asked, for a live watch.
+
+        `seen` is the caller's own dictionary. It maps the uid of every flow that
+        is still open to its packet count at the last call, and it is updated
+        here. Flows that have ended are returned one last time and then released,
+        so a watch that runs for days holds its open conversations and not every
+        conversation it ever saw.
+
+        Returns (flow records, uids that have ended, DNS records). A DNS record
+        is returned when it is new and again when its reply arrives, with `index`
+        naming it. `finalize` converted everything on every call, and its DNS
+        output attached replies once only, so a reply that came in the window
+        after its query was lost.
+        """
+        with self._lock:
+            changed, ended = [], []
+            for flow in self.completed:
+                changed.append(self._flow_record(flow))
+                ended.append(flow['_uid'])
+                seen.pop(flow['_uid'], None)
+            self.completed = []
+            for flow in self.flows.values():
+                count = flow['packets_sent'] + flow['packets_received']
+                if seen.get(flow['_uid']) != count:
+                    seen[flow['_uid']] = count
+                    changed.append(self._flow_record(flow))
+
+            names = []
+            for index, record in enumerate(self.dns_records):
+                addresses = joined_addresses(
+                    self._dns_answers.get(record.get('_answer_key'), []), 255)
+                if record.get('_reported') != addresses:
+                    record['_reported'] = addresses
+                    names.append({
+                        **{k: v for k, v in record.items() if not k.startswith('_')},
+                        'response_ip': addresses, 'index': index,
+                    })
+            return changed, ended, names
+
     def _flow_record(self, f):
         metrics = compute_flow_metrics(f)
         return {
@@ -696,6 +856,7 @@ class FlowAggregator:
             'last_seen': datetime.fromtimestamp(f['last_seen'], tz=dt_timezone.utc),
             'unique_dst_ports': len(f['dst_ports']),
             'tcp_flags_seen': ''.join(sorted(f['tcp_flags'])),
+            'initiator_acked': (f['initiator_acked'] if f['protocol'] == 'TCP' else None),
             'app_protocol': f['app_protocol'],
             'app_protocol_source': f['app_protocol_source'],
             'dns_query_count': f['dns_query_count'],
@@ -722,5 +883,5 @@ class FlowAggregator:
         for record in self.dns_records:
             if '_answer_key' in record:
                 addresses = self._dns_answers.get(record.pop('_answer_key'), [])
-                record['response_ip'] = ', '.join(addresses)[:255]
+                record['response_ip'] = joined_addresses(addresses, 255)
         return self.dns_records

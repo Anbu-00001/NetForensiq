@@ -2,6 +2,8 @@
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
+from django.utils import timezone
+
 from .models import User
 from .models import AuditLog
 
@@ -13,6 +15,16 @@ class CustomUserAdmin(UserAdmin):
             'fields': ('role', 'badge_id', 'department', 'is_approved', 'approved_by', 'approved_at')
         }),
     )
+    # Set by the act of approving, below; editable, they were a way to change
+    # who had approved an account without a trace.
+    readonly_fields = UserAdmin.readonly_fields + ('approved_by', 'approved_at')
+
+    def save_model(self, request, obj, form, change):
+        obj._decided_by = request.user
+        if 'is_approved' in form.changed_data:
+            obj.approved_by = request.user if obj.is_approved else None
+            obj.approved_at = timezone.now() if obj.is_approved else None
+        super().save_model(request, obj, form, change)
 
 
 admin.site.register(User, CustomUserAdmin)

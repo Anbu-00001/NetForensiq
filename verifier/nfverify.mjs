@@ -8,7 +8,8 @@
 //   node nfverify.mjs package.nfcase.json
 //   node nfverify.mjs package.nfcase.json --fingerprint "a1b2c3d4 e5f6..." exhibit.pcap cert.pdf
 //
-// Exit status: 0 verified, 1 does not verify (or a file does not match), 2 usage.
+// Exit status: 0 verified, 1 does not verify, not checked, or a file does not match,
+// 2 usage.
 import { readFileSync } from 'node:fs';
 import { fileLike, load } from './lib.mjs';
 
@@ -41,5 +42,6 @@ for (const file of files) {
   if (!match) allMatch = false;
   console.log(`\n${file}: ${what}\n  sha256 ${digests.sha256}`);
 }
-console.log(`\nResult: ${result.ok && allMatch ? 'verified' : 'DOES NOT VERIFY'}`);
+const newer = result.checks.some((c) => c.id === 'newer');
+console.log(`\nResult: ${result.ok && allMatch ? 'verified' : newer ? 'NOT CHECKED (newer format)' : 'DOES NOT VERIFY'}`);
 process.exit(result.ok && allMatch ? 0 : 1);

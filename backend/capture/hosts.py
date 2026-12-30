@@ -23,7 +23,7 @@ engine is reflected immediately.
 
 Roles are proposals, not facts
 ------------------------------
-The role assigned to a host — resolver, gateway, server, client — is inferred
+The role assigned to a host — resolver, server, scanner, client — is inferred
 from behaviour observed in this capture alone. A machine that answered DNS for
 three others is *probably* the resolver, but a capture is a keyhole and the
 inference can be wrong. Every role therefore carries the observation that
@@ -54,7 +54,7 @@ MIN_PEERS_FOR_SERVICE = 2
 SEVERITY_ORDER = ('critical', 'high', 'medium', 'low', 'info')
 
 
-def _role(host, stats, resolver_ips, gateway_ips):
+def _role(host, stats, resolver_ips):
     """
     What this machine appears to be, and why.
 
@@ -66,11 +66,10 @@ def _role(host, stats, resolver_ips, gateway_ips):
             f'answered DNS on port {DNS_PORT} for '
             f'{len(stats["dns_clients"])} other machines'
         )
-    if host in gateway_ips:
-        return 'gateway', (
-            f'carried traffic for {len(stats["internal_peers"])} internal '
-            f'machines reaching outside the monitored network'
-        )
+    # There is no "gateway" here any more. A router forwards packets addressed to
+    # somebody else, so it does not appear as an end of the conversations it
+    # carries, and any outside web server that two machines had used was called
+    # one (audit of 28 Dec 2026, bug 52).
     if (stats['flows_received'] > stats['flows_initiated']
             and len(stats['peers']) >= MIN_PEERS_FOR_SERVICE):
         ports = sorted(stats['listening_ports'])[:4]
@@ -92,7 +91,7 @@ def _role(host, stats, resolver_ips, gateway_ips):
     )
 
 
-def _verdict(stats, findings, internal):
+def _verdict(stats, findings, internal, dismissed=0):
     """
     One sentence an officer can read aloud.
 
@@ -101,8 +100,13 @@ def _verdict(stats, findings, internal):
     """
     if not findings:
         side = 'inside' if internal else 'outside'
+        opening = (
+            f'{dismissed} finding{"s" if dismissed != 1 else ""} against this machine '
+            f'{"were" if dismissed != 1 else "was"} reviewed and dismissed, and nothing '
+            f'else was flagged.' if dismissed else
+            'Nothing was flagged against this machine.')
         return (
-            f'Nothing was flagged against this machine. It is {side} the '
+            f'{opening} It is {side} the '
             f'monitored network and accounted for {stats["flow_count"]} '
             f'conversations.'
         )
@@ -223,29 +227,30 @@ def profile_hosts(session, limit=None):
             'rule_id', 'severity', 'title', 'subject_ip', 'triage_status'):
         if d['subject_ip']:
             by_host[d['subject_ip']].append(d)
+    # Dismissed ones are counted and listed, and they do not describe the machine.
+    dismissed = {host: [d for d in rows if d['triage_status'] == Detection.Triage.DISMISSED]
+                 for host, rows in by_host.items()}
 
     resolvers = {h for h, s in stats.items()
                  if len(s['dns_clients']) >= MIN_PEERS_FOR_SERVICE}
-    gateways = {h for h, s in stats.items()
-                if len(s['internal_peers']) >= MIN_PEERS_FOR_SERVICE
-                and s['flows_received'] > 0 and not is_internal(h, networks)}
 
     rank = {sev: i for i, sev in enumerate(SEVERITY_ORDER)}
     profiles = []
     for host, s in stats.items():
         findings = sorted(
-            by_host.get(host, []),
+            (d for d in by_host.get(host, [])
+             if d['triage_status'] != Detection.Triage.DISMISSED),
             key=lambda d: rank.get(d['severity'], len(SEVERITY_ORDER)),
         )
         internal = is_internal(host, networks)
-        role, role_evidence = _role(host, s, resolvers, gateways)
+        role, role_evidence = _role(host, s, resolvers)
 
         profiles.append({
             'ip': host,
             'is_internal': internal,
             'role': role,
             'role_evidence': role_evidence,
-            'verdict': _verdict(s, findings, internal),
+            'verdict': _verdict(s, findings, internal, len(dismissed.get(host, []))),
 
             'flow_count': s['flow_count'],
             'flows_initiated': s['flows_initiated'],
@@ -266,6 +271,7 @@ def profile_hosts(session, limit=None):
             'ja4_fingerprints': sorted(s['ja4']),
 
             'finding_count': len(findings),
+            'dismissed_count': len(dismissed.get(host, [])),
             'distinct_rules': sorted({f['rule_id'] for f in findings}),
             'worst_severity': findings[0]['severity'] if findings else None,
             'findings': [

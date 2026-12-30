@@ -75,7 +75,7 @@ HOW_TO_VERIFY = (
     'exhibit file or a certificate PDF, choose it too.'
 )
 
-_HEX64 = re.compile(r'^[0-9a-f]{64}$')
+_HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
 class PackageError(Exception):
@@ -123,6 +123,22 @@ def custody_entry(event):
     }
 
 
+def _certificate_sha256(cert):
+    """
+    The digest recorded when the document was issued. A file that no longer
+    matches it is refused: the package used to hash whatever was on disk and
+    sign for it, while the download refused the same file (field audit, F-12).
+    """
+    if not cert.pdf_path:
+        return None
+    found = _optional_sha256(cert.pdf_path)
+    if cert.pdf_sha256 and found and found != cert.pdf_sha256:
+        raise PackageError(
+            f'The document of certificate {cert.reference} is not the one that was issued '
+            f'(SHA-256 {found}, recorded {cert.pdf_sha256}). No package was made.')
+    return found
+
+
 def _certificate(cert):
     return {
         'reference': cert.reference,
@@ -145,12 +161,17 @@ def _certificate(cert):
         },
         'findings_summary': cert.findings_summary,
         # Lets a recipient confirm the PDF they were handed is the one issued.
-        'pdf_sha256': _optional_sha256(cert.pdf_path) if cert.pdf_path else None,
+        'pdf_sha256': _certificate_sha256(cert),
     }
 
 
 def _exhibit(record):
     intact, computed = record.verify()
+    reason = ''
+    if intact is None:
+        reason = record.unchecked_reason or 'the stored copy could not be read'
+    elif not intact and computed is None:
+        reason = 'the encrypted copy failed its authentication check'
     events = list(record.custody_events.order_by('sequence'))
     entries = [custody_entry(e) for e in events]
     return {
@@ -183,9 +204,13 @@ def _exhibit(record):
         'police_station': record.police_station,
         # Re-hashed at export, not copied from the record: a package that says
         # "intact" because it was intact when sealed is a package that cannot
-        # report a file changed since.
+        # report a file changed since. Three answers: true, false, and null for
+        # "could not be checked", with the reason. Until 28 Dec 2026 the third
+        # was written as false, a signed statement that an exhibit nobody had
+        # checked did not match (audit, bug 4).
         'content_check': {
-            'intact': bool(intact),
+            'intact': intact,
+            'reason': reason,
             'checked_at': timezone.now().isoformat(),
             'computed_sha256': computed,
         },
@@ -273,7 +298,13 @@ def build_case_package(records, *, case=None, private_key=None):
         'exhibits': [e['exhibit_number'] for e in manifest['exhibits']],
         'key_fingerprint': fingerprint,
         'all_content_intact': all(
-            e['content_check']['intact'] for e in manifest['exhibits']),
+            e['content_check']['intact'] is True for e in manifest['exhibits']),
+        'content_not_checked': [
+            e['exhibit_number'] for e in manifest['exhibits']
+            if e['content_check']['intact'] is None],
+        'content_failed': [
+            e['exhibit_number'] for e in manifest['exhibits']
+            if e['content_check']['intact'] is False],
     }
 
 
@@ -315,7 +346,7 @@ def chain_problems(evidence_id, custody):
         if entry.get('action') == CustodyEvent.Action.LOG_GAP:
             problems.append(
                 f'entry #{n} records a break in this log: {entry.get("detail")}')
-        if not _HEX64.match(str(entry.get('entry_hash', ''))):
+        if not _HEX64.fullmatch(str(entry.get('entry_hash', ''))):
             problems.append(f'entry #{n}: entry_hash is not a SHA-256 digest')
         elif entry_hash(evidence_id, entry) != entry['entry_hash']:
             problems.append(f'entry #{n}: content has been altered')
@@ -332,14 +363,201 @@ def normalise_fingerprint(text):
     return re.sub(r'[^0-9a-f]', '', (text or '').lower())
 
 
+# ── reading, strictly ──
+#
+# A verifier that guesses what a malformed field was meant to say will, sooner
+# or later, guess differently from another verifier. So the shape is checked
+# before anything in it is used, and whatever is not as expected fails. The
+# table, the order and the wording are the same in verifier/src/verify-core.js.
+
+MAX_DEPTH = 64
+MAX_WHOLE = 2 ** 53 - 1  # beyond this JavaScript cannot tell neighbours apart
+_BASE64 = re.compile(r'[A-Za-z0-9+/]*={0,2}')
+_SURROGATE = re.compile('[\ud800-\udfff]')
+_FAMILY = re.compile(r'(netforensiq\.case-(?:package|manifest)/)([1-9][0-9]{0,8})')
+
+_ENTRY = (
+    ('sequence', 'whole'), ('action', 'text'), ('actor_badge', 'text'), ('actor_ip', 'text'),
+    ('detail', 'text'), ('timestamp', 'text'), ('previous_hash', 'text'), ('entry_hash', 'text'),
+)
+_CUSTODY = (('event_count', 'whole'), ('head_hash', 'text'), ('events', _ENTRY))
+_CERTIFICATE = (
+    ('reference', 'text'), ('certified_sha256', 'text'),
+    ('is_complete', 'flag?'), ('pdf_sha256', 'text?'),
+)
+_EXHIBIT = (
+    ('evidence_id', 'whole'), ('exhibit_number', 'text'), ('sha256', 'text'),
+    ('sha1', 'text?'), ('md5', 'text?'), ('file_size_bytes', 'whole?'),
+    ('original_filename', 'text?'), ('provenance_label', 'text?'),
+    ('is_demonstration_only', 'flag?'), ('sealed_at', 'text?'),
+    ('fir_number', 'text?'), ('police_station', 'text?'),
+    ('acquisition?', (('seized_from', 'text?'),)),
+    ('content_check', (('intact', 'flag?'), ('reason', 'text?'), ('computed_sha256', 'text?'))),
+    ('custody', _CUSTODY),
+    ('certificates', _CERTIFICATE),
+)
+_MANIFEST = (
+    ('case?', (('case_number', 'text?'), ('title', 'text?'),
+               ('fir_number', 'text?'), ('police_station', 'text?'))),
+    ('tool?', (('name', 'text?'), ('version', 'text?'), ('apk_engine_version', 'text?'),
+               ('rule_base_rates_sha256', 'text?'))),
+    ('exhibits', _EXHIBIT),
+)
+_LISTS = ('events', 'certificates', 'exhibits')
+
+
+def _whole(value):
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and abs(value) <= MAX_WHOLE)
+
+
+def _shape_problem(value, fields, path=''):
+    """The first thing in `value` that is not as the table says, or ''."""
+    if not isinstance(value, dict):
+        return f'{path or "the manifest"} is not an object'
+    for name, kind in fields:
+        optional = name.endswith('?') or (isinstance(kind, str) and kind.endswith('?'))
+        name = name.rstrip('?')
+        where = f'{path}.{name}' if path else name
+        item = value.get(name)
+        if item is None:
+            if optional:
+                continue
+            return f'{where} is missing'
+        if name in _LISTS:
+            if not isinstance(item, list):
+                return f'{where} is not a list'
+            for index, child in enumerate(item):
+                problem = _shape_problem(child, kind, f'{where}[{index}]')
+                if problem:
+                    return problem
+        elif isinstance(kind, tuple):
+            problem = _shape_problem(item, kind, where)
+            if problem:
+                return problem
+        elif kind.startswith('text') and not isinstance(item, str):
+            return f'{where} is not text'
+        elif kind.startswith('whole') and not _whole(item):
+            return f'{where} is not a whole number'
+        elif kind.startswith('flag') and not isinstance(item, bool):
+            return f'{where} is not true or false'
+    return ''
+
+
+def _number(text):
+    """A JSON number as JavaScript reads it: 1.0 and 1e0 are 1."""
+    value = float(text)
+    if abs(value) <= MAX_WHOLE and value.is_integer():
+        return int(value)
+    return value
+
+
+def _refuse_constant(name):
+    raise ValueError(f'{name} is not JSON')
+
+
+def _read_json(text):
+    """(value, '') or (None, why it was refused)."""
+    unreadable = 'not readable as JSON (damaged, or nested far deeper than a package is)'
+    try:
+        value = json.loads(text, parse_int=_number, parse_float=_number,
+                           parse_constant=_refuse_constant)
+    except (ValueError, RecursionError):
+        return None, unreadable
+    waiting = [(value, 1)]
+    not_text = False
+    while waiting:
+        item, depth = waiting.pop()
+        if isinstance(item, str):
+            not_text = not_text or bool(_SURROGATE.search(item))
+        elif isinstance(item, (dict, list)):
+            if depth > MAX_DEPTH:
+                return None, unreadable
+            if isinstance(item, dict):
+                waiting.extend((key, depth + 1) for key in item)
+                item = item.values()
+            waiting.extend((child, depth + 1) for child in item)
+    if not_text:
+        return None, 'it holds a character that is not valid text'
+    return value, ''
+
+
+def _newer(stated, mine):
+    """Whether `stated` names a later version of the format `mine`."""
+    theirs = _FAMILY.fullmatch(stated) if isinstance(stated, str) else None
+    ours = _FAMILY.fullmatch(mine)
+    return bool(theirs and theirs[1] == ours[1] and int(theirs[2]) > int(ours[2]))
+
+
+def _newer_text(stated, mine):
+    return (f'this package is in a newer format ({stated}) than this verifier reads ({mine}). '
+            'It has not been checked, and nothing here says anything is wrong with it. '
+            'Use a newer verifier.')
+
+
+def _base64(value):
+    if not isinstance(value, str) or len(value) % 4 or not _BASE64.fullmatch(value):
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+
+
+def _content_result(exhibit):
+    """(level, sentence) for what the laboratory said about its own copy."""
+    check = exhibit['content_check']
+    intact, reason = check.get('intact'), check.get('reason') or ''
+    computed = check.get('computed_sha256')
+    if intact is None:
+        return 'info', (
+            'the laboratory could NOT check its stored copy when it made this package'
+            + (f' ({reason})' if reason else '') + '. That does not mean the copy was altered, '
+            'and it does not mean it was not. Hash your own copy to check it.')
+    if intact:
+        if computed is not None and computed != exhibit['sha256']:
+            return 'fail', (
+                'the package says the stored file matched, but the digest it gives is '
+                'not the sealed SHA-256')
+        return 'info', (
+            'the laboratory re-hashed the stored file at export and it matched. This is '
+            "the laboratory's statement; hash your own copy to check it yourself.")
+    if computed is not None:
+        return 'fail', (
+            'the stored file did NOT match its sealed hash when the package was made')
+    if reason:
+        return 'fail', f'the stored file failed its check when the package was made: {reason}'
+    return 'fail', (
+        'the laboratory did not confirm its stored copy when the package was made. '
+        'Packages made before 29 December 2026 said this both when the copy failed the '
+        'check and when it could not be checked; ask the laboratory which it was')
+
+
+def clock_problems(custody):
+    """
+    Entries dated before the one they follow. A wrong clock is not an altered
+    log, so these are told to the reader and never fail the package.
+    """
+    notes = []
+    events = custody.get('events') or []
+    for before, entry in zip(events, events[1:]):
+        # ISO 8601 text in one zone sorts in time order; other zones are left alone.
+        if (entry['timestamp'].endswith('+00:00') and before['timestamp'].endswith('+00:00')
+                and entry['timestamp'] < before['timestamp']):
+            notes.append(f"entry #{entry['sequence']} is dated {entry['timestamp']}, earlier than "
+                         f"the entry before it ({before['timestamp']}): the laboratory's clock was "
+                         f"changed, or was wrong, between them")
+    return notes
+
+
 def verify_package(text, expected_fingerprint=None):
     """
     Verify a package. Returns {'ok', 'checks', 'fingerprint', 'manifest'}.
 
     `checks` is a list of {'id', 'level', 'text'}, level one of 'pass', 'fail',
     'info'. `ok` is True only if nothing failed. A package whose signature does
-    not verify returns no manifest: its contents are not to be trusted or shown
-    as if they were.
+    not verify, or whose signed contents do not have the expected shape, returns
+    no manifest: its contents are not to be shown as if they were trusted.
     """
     checks = []
 
@@ -348,28 +566,28 @@ def verify_package(text, expected_fingerprint=None):
 
     result = {'ok': False, 'checks': checks, 'fingerprint': None, 'manifest': None}
 
-    try:
-        envelope = json.loads(text)
-    except ValueError:
-        # No parser detail: each language words its own, and the two verifiers
-        # are required to give identical results.
-        add('envelope', 'fail', 'not valid JSON')
+    envelope, refused = _read_json(text)
+    if refused:
+        add('envelope', 'fail', refused)
         return result
-    if not isinstance(envelope, dict) or envelope.get('format') != FORMAT:
+    stated = envelope.get('format') if isinstance(envelope, dict) else None
+    if _newer(stated, FORMAT):
+        add('newer', 'fail', _newer_text(stated, FORMAT))
+        return result
+    if stated != FORMAT:
         add('envelope', 'fail', f'not a {FORMAT} file')
         return result
     add('envelope', 'pass', f'format {FORMAT}')
 
     manifest_json = envelope.get('manifest_json')
-    sig = envelope.get('signature') or {}
-    try:
-        public = base64.b64decode(sig.get('public_key', ''), validate=True)
-        value = base64.b64decode(sig.get('value', ''), validate=True)
-    except ValueError:
-        add('signature', 'fail', 'the signature or public key is not valid base64')
-        return result
-    if sig.get('algorithm') != 'ed25519' or not isinstance(manifest_json, str):
+    sig = envelope.get('signature')
+    if (not isinstance(sig, dict) or sig.get('algorithm') != 'ed25519'
+            or not isinstance(manifest_json, str)):
         add('signature', 'fail', 'unsupported or missing signature')
+        return result
+    public, value = _base64(sig.get('public_key')), _base64(sig.get('value'))
+    if public is None or value is None:
+        add('signature', 'fail', 'the signature or public key is not valid base64')
         return result
 
     fingerprint = signing.fingerprint(public)
@@ -382,7 +600,7 @@ def verify_package(text, expected_fingerprint=None):
         return result
     add('signature', 'pass', 'the manifest is exactly as it was signed')
 
-    if sig.get('key_fingerprint') and sig['key_fingerprint'] != fingerprint:
+    if sig.get('key_fingerprint') not in (None, '', fingerprint):
         add('fingerprint', 'fail',
             'the fingerprint written in the file is not the fingerprint of its key')
     elif expected_fingerprint:
@@ -399,46 +617,48 @@ def verify_package(text, expected_fingerprint=None):
             'key; it does not show the key is the laboratory\'s. Compare the '
             'fingerprint with one you obtained separately.')
 
-    try:
-        manifest = json.loads(manifest_json)
-    except ValueError:
-        add('manifest', 'fail', 'the signed manifest is not valid JSON')
+    manifest, refused = _read_json(manifest_json)
+    if refused:
+        add('manifest', 'fail', f'the signed manifest cannot be read: {refused}')
         return result
-    if manifest.get('schema') != MANIFEST_SCHEMA:
-        add('manifest', 'fail', f'unsupported manifest schema {manifest.get("schema")!r}')
+    schema = manifest.get('schema') if isinstance(manifest, dict) else None
+    if _newer(schema, MANIFEST_SCHEMA):
+        add('newer', 'fail', _newer_text(schema, MANIFEST_SCHEMA))
+        return result
+    if schema != MANIFEST_SCHEMA:
+        add('manifest', 'fail', f'the signed manifest is not a {MANIFEST_SCHEMA}')
+        return result
+    problem = _shape_problem(manifest, _MANIFEST)
+    if not problem and not manifest['exhibits']:
+        problem = 'it describes no exhibit'
+    if problem:
+        add('manifest', 'fail', f'the signed manifest is malformed: {problem}')
         return result
     result['manifest'] = manifest
 
-    for exhibit in manifest.get('exhibits', []):
-        number = exhibit.get('exhibit_number', '?')
-        problems = chain_problems(exhibit.get('evidence_id'), exhibit.get('custody') or {})
+    for exhibit in manifest['exhibits']:
+        number = exhibit['exhibit_number'] or '?'
+        problems = chain_problems(exhibit['evidence_id'], exhibit['custody'])
         if problems:
             for problem in problems:
                 add(f'chain:{number}', 'fail', f'{number}: {problem}')
         else:
-            count = (exhibit.get('custody') or {}).get('event_count')
+            count = exhibit['custody']['event_count']
             add(f'chain:{number}', 'pass',
                 f'{number}: custody chain intact ({count} entries, every hash recomputed)')
+        for note in clock_problems(exhibit['custody']):
+            add(f'clock:{number}', 'info', f'{number}: {note}')
 
-        for field in ('sha256',):
-            if not _HEX64.match(str(exhibit.get(field, ''))):
-                add(f'hash:{number}', 'fail', f'{number}: {field} is not a SHA-256 digest')
+        if not _HEX64.fullmatch(exhibit['sha256']):
+            add(f'hash:{number}', 'fail', f'{number}: sha256 is not a SHA-256 digest')
 
-        check = exhibit.get('content_check') or {}
-        if check.get('intact'):
-            add(f'content:{number}', 'info',
-                f'{number}: the laboratory re-hashed the stored file at export and it '
-                f'matched. This is the laboratory\'s statement; hash your own copy to '
-                f'check it yourself.')
-        else:
-            add(f'content:{number}', 'fail',
-                f'{number}: the stored file did NOT match its sealed hash when the '
-                f'package was made')
+        level, sentence = _content_result(exhibit)
+        add(f'content:{number}', level, f'{number}: {sentence}')
 
-        for cert in exhibit.get('certificates', []):
-            if cert.get('certified_sha256') != exhibit.get('sha256'):
-                add(f'certificate:{cert.get("reference")}', 'fail',
-                    f'certificate {cert.get("reference")} certifies a different hash '
+        for cert in exhibit['certificates']:
+            if cert['certified_sha256'] != exhibit['sha256']:
+                add(f'certificate:{cert["reference"]}', 'fail',
+                    f'certificate {cert["reference"]} certifies a different hash '
                     f'from the exhibit it is filed against')
 
     result['ok'] = not any(c['level'] == 'fail' for c in checks)

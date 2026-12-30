@@ -11,21 +11,26 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import (
     action, api_view, permission_classes, throttle_classes,
 )
-from rest_framework.pagination import PageNumberPagination
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.response import Response
 
 from accounts.models import AuditLog
 from accounts.permissions import (
-    CanReadCommunicationContent, IsInvestigatorOrReadOnly,
+    CanReadCommunicationContent, IsApproved, IsInvestigatorOrReadOnly,
 )
 from accounts.utils import get_client_ip, log_action
+from evidence import access
 from evidence.crypto import EvidenceDecryptionError
 from evidence.models import CustodyEvent as EvidenceCustodyEvent
 from evidence.service import record_custody
+from netforensiq_backend.listing import LargePageAllowed, SearchableList
+from netforensiq_backend.request_data import (
+    address, body, identifier, number, ordering, text,
+)
 
-from . import importer
+from . import importer, intake
+from .capfile import NotACapture
 from .detection import (
     INFORMATIONAL_THRESHOLDS, THRESHOLDS, analyse_session, describe_home_net,
     is_internal, session_home_networks,
@@ -43,7 +48,7 @@ from .serializers import (
 )
 
 
-class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
+class CaptureSessionViewSet(SearchableList, viewsets.ReadOnlyModelViewSet):
     """Capture sessions, plus the analysis and summary actions over them."""
 
     # Running detection rewrites the whole finding set for a session, so it
@@ -52,6 +57,8 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsInvestigatorOrReadOnly]
 
     serializer_class = CaptureSessionSerializer
+    search_in = ('name', 'pcap_filename', 'interface', 'evidence__exhibit_number',
+                 'evidence__case_reference', 'evidence__case__case_number')
 
     def get_queryset(self):
         # `.order_by()` is not decoration. The model's Meta orders by
@@ -62,13 +69,13 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
         # import sat at the bottom of the list. Stated explicitly here so it
         # cannot be lost to a query-planning detail again.
         return (
-            CaptureSession.objects
+            access.sessions(self.request.user, CaptureSession.objects)
             .annotate(detection_count=Count('detections', distinct=True))
-            .select_related('started_by')
-            .order_by('-started_at')
+            .select_related('started_by', 'evidence')
+            .order_by('-started_at', '-id')
         )
 
-    @action(detail=True, methods=['get'], permission_classes=[IsAuthenticated])
+    @action(detail=True, methods=['get'], permission_classes=[IsApproved])
     def progress(self, request, pk=None):
         """
         How far this session's import has got.
@@ -81,7 +88,7 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
         here, at the moment it is noticed, rather than being shown as running
         for ever (`importer.STALE_AFTER_SECONDS`).
         """
-        session = get_object_or_404(CaptureSession, pk=pk)
+        session = get_object_or_404(access.sessions(request.user, CaptureSession.objects), pk=pk)
         state = importer.progress_of(session)
         if state['stale']:
             importer.abandon_stale(session)
@@ -92,7 +99,12 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
     def analyse(self, request, pk=None):
         """Run the detection rules over this session."""
         session = self.get_object()
-        summary = analyse_session(session)
+        if session.state == CaptureSession.State.RUNNING:
+            return Response(
+                {'detail': 'This capture is still being read or watched. The rules run '
+                           'over it when that is done.'},
+                status=status.HTTP_409_CONFLICT)
+        summary = analyse_session(session, actor=request.user, actor_ip=get_client_ip(request))
         log_action(
             request, AuditLog.Action.ANALYSE_SESSION, user=request.user,
             username_attempted=request.user.username,
@@ -132,7 +144,10 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        findings = session.detections.select_related('flow', 'session__evidence')
+        # A dismissed finding would raise an alert in somebody else's console.
+        findings = session.detections.standing().select_related(
+            'flow', 'session__evidence')
+        dismissed = session.detections.count() - findings.count()
         content_type, _render = FORMATS[fmt]
 
         log_action(
@@ -153,6 +168,7 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
         response['Content-Disposition'] = (
             f'attachment; filename="netforensiq-session-{session.id}.{fmt}"'
         )
+        response['X-NetForensiq-Dismissed-Left-Out'] = str(dismissed)
         return response
 
     @action(detail=True, methods=['get'])
@@ -230,7 +246,7 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
             .order_by('-bytes')[:10]
         )
         severities = list(
-            session.detections.values('severity')
+            session.detections.standing().values('severity')
             .annotate(count=Count('id')).order_by()
         )
         # The names asked for most often. A DNS count on its own says a number
@@ -250,7 +266,9 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
                 'packets': session.packet_count,
                 'bytes': session.byte_count,
                 'dns_queries': session.dns_records.count(),
-                'detections': session.detections.count(),
+                'detections': session.detections.standing().count(),
+                'detections_dismissed': session.detections.filter(
+                    triage_status=Detection.Triage.DISMISSED).count(),
                 # Reported separately because the dashboard used to label
                 # the total as "awaiting triage" — a figure that never
                 # dropped however many findings an analyst reviewed.
@@ -349,7 +367,8 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        action_name = (request.data.get('action') or '').strip().lower()
+        data = body(request)
+        action_name = text(data, 'action').lower()
 
         if action_name == 'stop':
             log_action(
@@ -365,22 +384,29 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        interface = (request.data.get('interface') or '').strip()
+        interface = text(data, 'interface', limit=200)
         if not interface:
             return Response(
                 {'detail': 'Name the interface to watch.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Keeping the packets is a choice, because a watch can run for days. If
+        # they are to become an exhibit, their origin has to be declared.
+        seal = None
+        if data.get('seal') in (True, 'true', '1', 1):
+            seal = {'provenance': intake.provenance(data, 'capture'),
+                    **intake.declared(data)}
+
         try:
             state = live.start(
+                seal=seal,
                 interface=interface,
-                window_seconds=request.data.get('window_seconds')
-                or live.DEFAULT_WINDOW,
-                home_net=(request.data.get('home_net') or '').strip(),
-                bpf_filter=(request.data.get('bpf_filter') or '').strip(),
+                window_seconds=number(data, 'window_seconds') or live.DEFAULT_WINDOW,
+                home_net=text(data, 'home_net', limit=400),
+                bpf_filter=text(data, 'bpf_filter', limit=255),
                 user=request.user,
-                name=(request.data.get('name') or '').strip(),
+                name=text(data, 'name', limit=150),
             )
         except live.MonitorBusy as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
@@ -483,7 +509,7 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
         # so the exclusion quietly matched everything and no host ever showed a
         # finding. The graph looked correct and was empty of the one thing it
         # exists to show.
-        subjects = session.detections.filter(subject_ip__isnull=False)
+        subjects = session.detections.standing().filter(subject_ip__isnull=False)
         worst = dict(
             subjects.values('subject_ip')
             .annotate(rank=Max('severity_rank'))
@@ -700,7 +726,7 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
             'focus': focus,
             'edges_total': len(candidates),
             'edges_withheld': edges_withheld,
-            'home_networks': describe_home_net(networks),
+            'home_networks': describe_home_net(session),
             # The sentence the picture is making. A diagram that leaves the
             # reader to work out its own point is a diagram most readers walk
             # past, and the officers this is for are not going to count circles.
@@ -781,7 +807,7 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
             where = ', inside the monitored network' if inside else ''
         else:
             who = f'{len(implicated)} machines are implicated'
-            where = (f' — all of them inside the monitored network'
+            where = (' — all of them inside the monitored network'
                      if inside == len(implicated)
                      else f' — {inside} of them inside the monitored network'
                      if inside else '')
@@ -876,22 +902,33 @@ class CaptureSessionViewSet(viewsets.ReadOnlyModelViewSet):
 class FlowViewSet(viewsets.ReadOnlyModelViewSet):
     """Flows, filterable by session, risk and endpoint."""
 
+    # The columns a client may sort by. It used to be any path Django could
+    # follow, including session__started_by__password.
+    ORDERING = {
+        'id', 'risk_score', 'first_seen', 'last_seen', 'duration_seconds', 'protocol',
+        'app_protocol', 'src_ip', 'dst_ip', 'src_port', 'dst_port', 'initiator_ip',
+        'bytes_sent', 'bytes_received', 'packets_sent', 'packets_received',
+        'payload_entropy', 'interval_dispersion', 'detection_count',
+    }
+
     def get_queryset(self):
-        qs = Flow.objects.annotate(detection_count=Count('detections'))
+        qs = access.of_session(self.request.user, Flow.objects).annotate(detection_count=Count('detections'))
         params = self.request.query_params
 
-        if params.get('session'):
-            qs = qs.filter(session_id=params['session'])
+        session = identifier(params, 'session')
+        if session:
+            qs = qs.filter(session_id=session)
         if params.get('protocol'):
-            qs = qs.filter(protocol=params['protocol'].upper())
-        if params.get('ip'):
-            ip = params['ip']
+            qs = qs.filter(protocol=text(params, 'protocol').upper())
+        ip = address(params, 'ip')
+        if ip:
             qs = qs.filter(Q(src_ip=ip) | Q(dst_ip=ip))
         if params.get('flagged') == 'true':
             qs = qs.filter(risk_score__gt=0)
 
-        ordering = params.get('ordering', '-risk_score')
-        return qs.order_by(ordering, '-last_seen')
+        # `-id` last: without a unique column, rows that tie can appear on two
+        # pages or on none.
+        return qs.order_by(ordering(params, self.ORDERING, '-risk_score'), '-last_seen', '-id')
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -935,7 +972,7 @@ class FlowViewSet(viewsets.ReadOnlyModelViewSet):
         client_ip, client_port, server_ip, server_port = conversation_endpoints(flow)
         try:
             client, server = reassemble_flow(record.stored_path, flow)
-        except UnsupportedCapture as exc:
+        except (UnsupportedCapture, NotACapture) as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         except (OSError, EvidenceDecryptionError) as exc:
             return Response({'detail': f'Could not read the exhibit: {exc}'},
@@ -966,28 +1003,15 @@ class DNSRecordViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = DNSRecordSerializer
 
     def get_queryset(self):
-        qs = DNSRecord.objects.all()
+        qs = access.of_session(self.request.user, DNSRecord.objects.all())
         params = self.request.query_params
-        if params.get('session'):
-            qs = qs.filter(session_id=params['session'])
-        if params.get('min_length'):
-            qs = qs.filter(subdomain_length__gte=params['min_length'])
+        session = identifier(params, 'session')
+        if session:
+            qs = qs.filter(session_id=session)
+        shortest = number(params, 'min_length', low=0, high=10_000)
+        if shortest is not None:
+            qs = qs.filter(subdomain_length__gte=shortest)
         return qs
-
-
-class LargePageAllowed(PageNumberPagination):
-    """
-    Default page of 50, up to 500 on request.
-
-    The findings list is read whole — an officer triaging a capture needs all
-    of it, and the page counts "awaiting review" across the set. At 50 per page
-    that was seven sequential requests for one capture, which is slow and
-    spends the hourly request budget for no benefit. The cap stays, because an
-    unbounded page_size is a denial-of-service parameter.
-    """
-
-    page_size_query_param = 'page_size'
-    max_page_size = 500
 
 
 class DetectionViewSet(viewsets.ReadOnlyModelViewSet):
@@ -1002,12 +1026,13 @@ class DetectionViewSet(viewsets.ReadOnlyModelViewSet):
         # reports the exhibit it rests on, and without this each row costs two
         # extra queries. Over 343 findings in seven pages that is 1,372 round
         # trips, which took the findings page from responsive to timing out.
-        qs = Detection.objects.select_related(
+        qs = access.of_session(self.request.user, Detection.objects).select_related(
             'flow', 'session', 'session__evidence', 'reviewed_by',
         )
         params = self.request.query_params
-        if params.get('session'):
-            qs = qs.filter(session_id=params['session'])
+        session = identifier(params, 'session')
+        if session:
+            qs = qs.filter(session_id=session)
         if params.get('severity'):
             qs = qs.filter(severity=params['severity'])
         if params.get('triage'):
@@ -1024,7 +1049,9 @@ class DetectionViewSet(viewsets.ReadOnlyModelViewSet):
         the conclusion, not a rule id.
         """
         detection = self.get_object()
-        decision = request.data.get('status')
+        data = body(request)
+        decision = text(data, 'status')
+        note = text(data, 'note', limit=5000)
         valid = dict(Detection.Triage.choices)
 
         if decision not in valid:
@@ -1036,7 +1063,7 @@ class DetectionViewSet(viewsets.ReadOnlyModelViewSet):
         detection.triage_status = decision
         detection.reviewed_by = request.user
         detection.reviewed_at = timezone.now()
-        detection.review_note = request.data.get('note', '')
+        detection.review_note = note
         detection.save(update_fields=[
             'triage_status', 'reviewed_by', 'reviewed_at', 'review_note',
         ])

@@ -16,6 +16,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from capture.models import CaptureSession
+from evidence import scratch
 
 
 def _limit_memory(megabytes):
@@ -42,14 +43,28 @@ class Command(BaseCommand):
                             help='Address-space ceiling for this process.')
 
     def handle(self, *args, **opts):
+        from capture.importer import STALE_AFTER_SECONDS, progress_of
         from capture.service import run_pcap_import
 
         _limit_memory(opts['memory_mb'])
+        scratch.sweep()
 
         try:
             session = CaptureSession.objects.get(pk=opts['session'])
         except CaptureSession.DoesNotExist:
             raise CommandError(f"No capture session with id {opts['session']}.")
+
+        # Reading it again starts by removing what is there, so not over an
+        # analysis somebody may have worked on, and not under a running one.
+        if session.state == CaptureSession.State.COMPLETED:
+            raise CommandError(
+                f'Session {session.pk} was imported completely. To read the file again, '
+                f'import it into a new session.')
+        if (session.state == CaptureSession.State.RUNNING and session.progress_updated_at
+                and not progress_of(session)['stale']):
+            raise CommandError(
+                f'Another process is importing session {session.pk} and reported progress '
+                f'less than {STALE_AFTER_SECONDS // 60} minutes ago.')
 
         path = session.pcap_filename
         if not path or not os.path.exists(path):

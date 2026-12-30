@@ -58,6 +58,7 @@ describes.
 import threading
 import time
 
+from django.db import transaction
 from django.utils import timezone
 
 from .models import LiveMonitorState
@@ -167,6 +168,8 @@ def status():
         'bpf_filter': state.bpf_filter,
         'session_id': state.session_id,
         'session_name': state.session.name if state.session else '',
+        'exhibit_number': (state.session.evidence.exhibit_number
+                           if state.session and state.session.evidence else ''),
         'started_at': state.started_at.isoformat(),
         'ended_at': state.ended_at.isoformat() if state.ended_at else None,
         'error': (
@@ -194,8 +197,20 @@ def status():
     }
 
 
+def _close_abandoned(state):
+    """A watch whose process died left its session "running". Say what happened."""
+    session = state.session
+    if session and session.state == session.State.RUNNING:
+        session.state = session.State.FAILED
+        session.ended_at = state.last_heartbeat_at or timezone.now()
+        session.error_message = (
+            'The process running this watch stopped without closing it. What had been '
+            'recorded up to its last completed window is kept.')
+        session.save(update_fields=['state', 'ended_at', 'error_message'])
+
+
 def start(*, interface, window_seconds=DEFAULT_WINDOW, home_net='',
-          bpf_filter='', user=None, name=''):
+          bpf_filter='', user=None, name='', seal=None):
     """
     Begin watching an interface. Returns the status dict.
 
@@ -204,7 +219,13 @@ def start(*, interface, window_seconds=DEFAULT_WINDOW, home_net='',
     demonstration is the worst possible failure — a console that looks alive
     and is deaf.
     """
+    from .detection import validate_home_net
     from .privileges import can_capture
+
+    try:
+        home_net = validate_home_net(home_net)
+    except ValueError as exc:
+        raise MonitorRefused(str(exc)) from None
 
     window_seconds = max(MIN_WINDOW,
                          min(int(window_seconds or DEFAULT_WINDOW), MAX_WINDOW))
@@ -213,30 +234,27 @@ def start(*, interface, window_seconds=DEFAULT_WINDOW, home_net='',
     if not ok:
         raise MonitorRefused(reason)
 
-    state = LiveMonitorState.load()
-    if state.running and not state.is_stale:
-        raise MonitorBusy(
-            f'A monitor is already running on {state.interface} '
-            f'(session #{state.session_id}). Stop it before starting another: '
-            f'two sniffers on one interface raise two findings for one event.'
-        )
-
-    LiveMonitorState.objects.filter(pk=1).update(
-        running=True, stop_requested=False, interface=interface,
-        window_seconds=window_seconds, home_net=home_net,
-        bpf_filter=bpf_filter, session=None, started_by=user,
-        started_at=timezone.now(), ended_at=None, last_window_at=None,
-        last_heartbeat_at=timezone.now(), error='',
-        windows=0, packets=0, flows=0, findings_total=0, findings_new_total=0,
-        alerts_attempted=0, alerts_delivered=0,
-        recent=[], newest_findings=[], deliveries=[],
-    )
+    LiveMonitorState.load()          # makes sure the row exists
+    # The check and the claim are one step. Apart, two starts arriving together
+    # could both find nothing running.
+    with transaction.atomic():
+        state = LiveMonitorState.objects.select_for_update().get(pk=1)
+        if state.running and not state.is_stale:
+            raise MonitorBusy(
+                f'A monitor is already running on {state.interface} '
+                f'(session #{state.session_id}). Stop it before starting another: '
+                f'two sniffers on one interface raise two findings for one event.'
+            )
+        if state.running:
+            _close_abandoned(state)
+        _claim(interface=interface, window_seconds=window_seconds, home_net=home_net,
+               bpf_filter=bpf_filter, user=user)
 
     worker = threading.Thread(
         target=_run, name='netforensiq-monitor', daemon=True,
         kwargs={'interface': interface, 'window_seconds': window_seconds,
                 'home_net': home_net, 'bpf_filter': bpf_filter,
-                'user': user, 'name': name},
+                'user': user, 'name': name, 'seal': seal},
     )
     worker.start()
 
@@ -247,6 +265,19 @@ def start(*, interface, window_seconds=DEFAULT_WINDOW, home_net='',
             break
         time.sleep(0.05)
     return status()
+
+
+def _claim(*, interface, window_seconds, home_net, bpf_filter, user):
+    LiveMonitorState.objects.filter(pk=1).update(
+        running=True, stop_requested=False, interface=interface,
+        window_seconds=window_seconds, home_net=home_net,
+        bpf_filter=bpf_filter, session=None, started_by=user,
+        started_at=timezone.now(), ended_at=None, last_window_at=None,
+        last_heartbeat_at=timezone.now(), error='',
+        windows=0, packets=0, flows=0, findings_total=0, findings_new_total=0,
+        alerts_attempted=0, alerts_delivered=0,
+        recent=[], newest_findings=[], deliveries=[],
+    )
 
 
 def stop(timeout=None):
@@ -327,7 +358,7 @@ def _publish_session(session):
         session_id=session_id, last_heartbeat_at=timezone.now())
 
 
-def _run(*, interface, window_seconds, home_net, bpf_filter, user, name):
+def _run(*, interface, window_seconds, home_net, bpf_filter, user, name, seal=None):
     """The thread body. Every exit path leaves the row saying something true."""
     from django.db import close_old_connections
 
@@ -346,6 +377,7 @@ def _run(*, interface, window_seconds, home_net, bpf_filter, user, name):
             on_window=_record_window,
             should_stop=_should_stop,
             on_session=_publish_session,
+            seal=seal,
         )
     except Exception as exc:
         error = f'{type(exc).__name__}: {exc}'

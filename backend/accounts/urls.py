@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
 from django.urls import path
-from rest_framework_simplejwt.views import TokenRefreshView
 from .views import (
-    ApprovalStatusView, CustomTokenObtainPairView, LogoutView, MeView,
+    ApprovalStatusView, ApprovedTokenRefreshView, CustomTokenObtainPairView, LogoutView, MeView,
     PendingAccountsView, RegisterView, SignInAttemptsView,
 )
 
 urlpatterns = [
     path('register/', RegisterView.as_view(), name='register'),
     path('login/', CustomTokenObtainPairView.as_view(), name='login'),
-    path('login/refresh/', TokenRefreshView.as_view(), name='login-refresh'),
+    path('login/refresh/', ApprovedTokenRefreshView.as_view(), name='login-refresh'),
     path('me/', MeView.as_view(), name='me'),
     path('logout/', LogoutView.as_view(), name='logout'),
     # The approval queue. Administrators only — approving an account is the

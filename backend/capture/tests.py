@@ -430,15 +430,16 @@ class DirectionAndNoiseTests(TestCase):
         covert-channel rule ended up flagging 5,853 inbound scans.
         """
         from capture.detection import flow_direction
+        from capture.models import Flow
 
-        class FakeFlow:
-            initiator_ip = '203.0.113.9'
-            src_ip = '192.168.10.5'   # responder recorded as source
-            src_port = 5985           # the actual service
-            dst_ip = '203.0.113.9'
-            dst_port = 55684          # the client's ephemeral port
-
-        initiator, peer, service_port = flow_direction(FakeFlow())
+        flow = Flow(
+            initiator_ip='203.0.113.9', initiator_port=55684,
+            src_ip='192.168.10.5',    # responder recorded as source
+            src_port=5985,            # the actual service
+            dst_ip='203.0.113.9',
+            dst_port=55684,           # the client's ephemeral port
+        )
+        initiator, peer, service_port = flow_direction(flow)
         self.assertEqual(initiator, '203.0.113.9')
         self.assertEqual(peer, '192.168.10.5')
         self.assertEqual(service_port, 5985)
@@ -1367,9 +1368,10 @@ class CaptureUploadTests(TestCase):
     def test_no_temporary_copy_is_left_behind(self):
         """An unsealed duplicate of an exhibit sitting in /tmp is a leak."""
         import glob
+        import os
         self._post(self.officer)
         self.assertEqual(
-            glob.glob('/tmp/netforensiq-upload-*'), [],
+            glob.glob(os.path.join(tempfile.gettempdir(), 'nf-scratch-upload-*')), [],
             'the temporary upload copy must be removed',
         )
 
@@ -1859,8 +1861,14 @@ class AttackMappingTests(TestCase):
         """
         from capture.attack_mapping import classify
         plain = self._detection(
-            'EXFIL_VOLUME_ASYMMETRY', evidence={'is_tls': False})
+            'EXFIL_VOLUME_ASYMMETRY', evidence={'is_tls': False, 'app_protocol': 'HTTP'})
         self.assertEqual([t['id'] for t in classify(plain)], ['T1048.003'])
+
+        # Not TLS is not the same as in the clear.
+        for protocol in ('SSH', None):
+            other = self._detection(
+                'EXFIL_VOLUME_ASYMMETRY', evidence={'is_tls': False, 'app_protocol': protocol})
+            self.assertEqual([t['id'] for t in classify(other)], ['T1048'])
 
         tls = self._detection(
             'EXFIL_VOLUME_ASYMMETRY', evidence={'is_tls': True})

@@ -63,13 +63,18 @@ class Command(BaseCommand):
             ),
         )
         parser.add_argument(
-            '--provenance', choices=['seized', 'reference', 'synthetic'], default=None,
+            '--provenance', choices=['seized', 'produced', 'reference', 'synthetic'], default=None,
             help=(
                 'Declare where this capture came from. Omit to take the sidecar '
                 'manifest beside the file, or to record it as unattested when '
                 'there is none. Use "seized" only for a capture actually taken '
                 'from a network under investigation.'
             ),
+        )
+        parser.add_argument(
+            '--scene-digest', default='',
+            help='MD5, SHA-1 or SHA-256 noted when the file was seized. A file that '
+                 'does not match it is not sealed.',
         )
         parser.add_argument(
             '--no-seal', action='store_true',
@@ -80,6 +85,14 @@ class Command(BaseCommand):
         path = opts['pcap_path']
         if not os.path.exists(path):
             raise CommandError(f'File not found: {path}')
+
+        from capture.detection import validate_home_net
+
+        # Before sealing, so that a typing mistake does not leave an exhibit.
+        try:
+            home_net = validate_home_net(opts['home_net'])
+        except ValueError as exc:
+            raise CommandError(str(exc)) from None
 
         officer = None
         if opts['officer']:
@@ -102,6 +115,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(f'Sealing {path} before reading it…'))
             record = ingest_evidence(
                 path,
+                scene_digest=opts['scene_digest'],
                 exhibit_number=opts['exhibit'] or None,
                 case_reference=opts['case'],
                 fir_number=opts['fir'],
@@ -129,7 +143,7 @@ class Command(BaseCommand):
         session, (flow_count, dns_count) = run_pcap_import(
             pcap_path=path,
             name=opts['name'] or None,
-            home_net=opts['home_net'],
+            home_net=home_net,
             user=officer,
             evidence=record,
         )
@@ -141,6 +155,8 @@ class Command(BaseCommand):
             f"  Flows   : {flow_count}\n"
             f"  DNS     : {dns_count}"
         ))
+        from capture.outcome import coverage_statement
+        self.stdout.write(f'  Not read: {coverage_statement(session)}')
         if record:
             self.stdout.write(
                 f"  Sealed as exhibit {record.exhibit_number} "

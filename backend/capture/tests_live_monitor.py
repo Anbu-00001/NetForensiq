@@ -21,6 +21,7 @@ from django.test import TestCase, override_settings
 from scapy.layers.inet import IP, TCP
 
 from . import service
+from .detection import claim_of
 from .models import CaptureSession, Detection, Flow
 from .processor import FlowAggregator
 
@@ -218,4 +219,4 @@ class FingerprintTests(TestCase):
         second = Detection.objects.create(**common)
 
         self.assertNotEqual(first.id, second.id)
-        self.assertEqual(service._fingerprint(first), service._fingerprint(second))
+        self.assertEqual(claim_of(first), claim_of(second))

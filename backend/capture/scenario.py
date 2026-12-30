@@ -177,7 +177,7 @@ def reconstruct(session, min_findings=1):
     beaconing = beaconing_hosts_in(session)
 
     findings = list(
-        session.detections
+        session.detections.standing()
         .filter(subject_ip__isnull=False)
         .select_related('flow')
         .order_by('rule_id', 'id')
@@ -188,8 +188,10 @@ def reconstruct(session, min_findings=1):
         by_host[finding.subject_ip].append(finding)
 
     hosts = []
+    below = 0
     for host, host_findings in by_host.items():
         if len(host_findings) < min_findings:
+            below += 1
             continue
 
         stages = {}
@@ -266,6 +268,10 @@ def reconstruct(session, min_findings=1):
 
     return {
         'hosts': hosts,
+        # Hosts that carry a finding and fewer than were asked for. Without it
+        # an empty list read as "no host carries a finding" (bug 31).
+        'min_findings': min_findings,
+        'hosts_below_minimum': below,
         'tactics_total': len(TACTIC_ORDER),
         # The stages this tool can reach, in order — the track a host's
         # sequence is drawn against. Derived from the two lists above rather

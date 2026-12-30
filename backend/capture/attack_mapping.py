@@ -169,11 +169,13 @@ def classify(detection, beaconing_hosts=frozenset()):
     if rule == 'EXFIL_VOLUME_ASYMMETRY':
         if detection.subject_ip and detection.subject_ip in beaconing_hosts:
             return [T1041]
-        # .003 is the unencrypted variant. It is claimed only when the channel
-        # is known not to be TLS; choosing between the symmetric (.001) and
+        # .003 is the unencrypted variant. It is claimed only for a protocol that
+        # is known to be in the clear: "not TLS" also covers SSH; choosing between the symmetric (.001) and
         # asymmetric (.002) variants would require knowing the cipher, which
         # this tool does not, so the parent is used instead of a guess.
-        if evidence.get('is_tls') is False:
+        protocol = evidence.get('app_protocol') or (
+            detection.flow.app_protocol if detection.flow_id else '')
+        if evidence.get('is_tls') is False and protocol in CLEARTEXT_PROTOCOLS:
             return [T1048_003]
         return [T1048]
 
@@ -186,10 +188,15 @@ def classify(detection, beaconing_hosts=frozenset()):
     return []
 
 
+# Protocols that have no encrypted form on the same port. Mail protocols are left
+# out: they can switch to TLS after the greeting, which this does not look for.
+CLEARTEXT_PROTOCOLS = frozenset({'HTTP', 'FTP', 'FTP-DATA', 'TELNET', 'DNS'})
+
+
 def beaconing_hosts_in(session):
     """Addresses a beacon rule fired on, for the T1041/T1048 decision."""
     return set(
-        session.detections
+        session.detections.standing()
         .filter(rule_id__startswith='C2_BEACON_', subject_ip__isnull=False)
         .values_list('subject_ip', flat=True)
     )

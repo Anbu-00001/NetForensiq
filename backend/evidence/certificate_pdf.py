@@ -39,11 +39,12 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    BaseDocTemplate, Flowable, Frame, PageBreak, PageTemplate, Paragraph,
+    BaseDocTemplate, Flowable, Frame, PageBreak, PageTemplate,
     Spacer, Table, TableStyle,
 )
 
 from . import timesource
+from .pdf_text import Paragraph
 from .models import CustodianRelationship, DeviceType, HashAlgorithm
 
 # THE SCHEDULE prints the device types in this order across two lines. We keep
@@ -357,6 +358,15 @@ def _part_b(certificate, styles):
     return flow
 
 
+def _integrity_status(evidence):
+    if evidence.status != evidence.Status.TAMPERED:
+        return evidence.get_status_display()
+    # A certificate is issued only over a copy that has just matched its hash,
+    # so a standing TAMPERED status describes an earlier check, not this one.
+    return ('Found altered on an earlier check, recorded in the custody log (Annexure 2). '
+            'When this certificate was made the stored copy matched the hash above.')
+
+
 def _hash_report(certificate, styles):
     """
     The enclosure the Schedule asks for: "(Hash report to be enclosed with the
@@ -377,12 +387,12 @@ def _hash_report(certificate, styles):
         ['Exhibit number', evidence.exhibit_number],
         ['Original filename', evidence.original_filename],
         ['Size (bytes)', f"{evidence.file_size_bytes:,}"],
-        ['Acquired (IST)', f"{ist(evidence.acquisition_timestamp):%d/%m/%Y %H:%M:%S}"],
+        ['Taken into custody here (IST)', f"{ist(evidence.acquisition_timestamp):%d/%m/%Y %H:%M:%S}"],
         ['SHA-256', certificate.certified_sha256],
         ['SHA-1', certificate.certified_sha1 or '(not computed)'],
         ['MD5', certificate.certified_md5 or '(not computed)'],
         ['Algorithm declared', certificate.get_certified_algorithm_display()],
-        ['Integrity status', evidence.get_status_display()],
+        ['Integrity status', _integrity_status(evidence)],
         ['Last verified (IST)',
          f"{ist(evidence.last_verified_at):%d/%m/%Y %H:%M:%S}" if evidence.last_verified_at else '—'],
         ['Case reference', evidence.case_reference or '—'],
@@ -441,7 +451,7 @@ def _custody_annexure(certificate, styles):
     to an exhibit is who has held it, and it is labelled as our own addition so
     nobody reads it as a statutory requirement.
     """
-    from .service import verify_custody_chain
+    from .service import clock_notes, verify_custody_chain
 
     evidence = certificate.evidence
     ok, problems = verify_custody_chain(evidence)
@@ -519,6 +529,9 @@ def _custody_annexure(certificate, styles):
         ParagraphStyle('verdict', parent=styles['field'],
                        textColor=colors.HexColor('#1A7F37' if ok else '#B3261E')),
     ))
+
+    for note in clock_notes(evidence):
+        flow.append(Paragraph(f'<b>Times that cannot all be right:</b> {_e(note)}', styles['field']))
 
     # Where the timestamps in the table above actually come from.
     #
@@ -653,7 +666,7 @@ def render_certificate_pdf(certificate, output_path=None):
             '<b>REFERENCE CAPTURE.</b> Real traffic obtained from a published '
             'research corpus, used to demonstrate and validate the analysis. It '
             'was not seized in any investigation and is not evidence in any '
-            f'matter. {evidence.provenance_detail}',
+            f'matter. {_e(evidence.provenance_detail)}',
             ParagraphStyle('reference', parent=styles['field'],
                            textColor=colors.HexColor('#7A4F00'),
                            borderColor=colors.HexColor('#7A4F00'),

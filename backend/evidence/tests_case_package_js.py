@@ -26,6 +26,7 @@ from pathlib import Path
 from django.test import TestCase, override_settings
 
 from . import case_package, signing
+from .case_package_vectors import cases as malformed
 from .models import CustodyEvent
 from .service import issue_certificate, record_custody
 from .tests_case_package import PackageFixture
@@ -160,12 +161,51 @@ class CrossLanguageTests(PackageFixture, TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn(f'OK {len(cases)} cases identical', done.stdout)
 
+        # Two signatures nobody honest makes: one with a point of order 8 added
+        # to R, one from a public key that needs no private key. JavaScript used
+        # to accept the first and Python the second.
+        for name in ('torsion', 'identity'):
+            with self.subTest(signature=name):
+                forged = (directory / f'{name}.out').read_text()
+                self.assertFalse(case_package.verify_package(forged)['ok'])
+        self.assertIn('torsion refused, identity refused', done.stdout)
+
         # The other direction: signed by noble in JavaScript, verified here.
         signed = (directory / 'js-signed.out').read_text()
         fingerprint = (directory / 'js-signed.fingerprint').read_text().strip()
         report = case_package.verify_package(signed, fingerprint)
         self.assertTrue(report['ok'], [c for c in report['checks'] if c['level'] == 'fail'])
         self.assertEqual(report['fingerprint'], fingerprint)
+
+    def test_the_two_agree_on_packages_no_version_would_write(self):
+        """The audit of 28 Dec 2026 found opposite verdicts on 12 of these (bug 44)."""
+        directory = Path(tempfile.mkdtemp())
+        self._write(directory, 'good', self.text)
+        for name, (text, fingerprint) in malformed.items():
+            self._write(directory, name, text, fingerprint)
+        done = subprocess.run(
+            [NODE, str(VERIFIER / 'test' / 'cross_check.mjs'), str(directory)],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f'OK {len(malformed) + 1} cases identical', done.stdout)
+
+        # Everything passes only if it is a package that was meant to pass.
+        passing = {name for name, (text, fp) in malformed.items() if _expected(text, fp)['ok']}
+        self.assertEqual(passing, {
+            'cus-clock-backwards',
+            'cus-count-float',
+            'cus-sequence-exponent',
+            'cus-sequence-float',
+            'env-base64-unused-bits',
+            'env-huge-integer',
+            'exh-check-null',
+            'exh-id-float',
+            'exh-no-number',
+            'exh-not-checked',
+            'man-proto-key',
+            'ok',
+            'ok-with-fingerprint',
+        })
 
     def test_the_cases_really_do_differ_in_outcome(self):
         """Guard against a vacuous agreement: both sides failing everything."""

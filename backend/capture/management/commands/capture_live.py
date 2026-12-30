@@ -36,6 +36,29 @@ class Command(BaseCommand):
                  'rules only fire for initiators inside it.',
         )
 
+        parser.add_argument(
+            '--provenance', choices=['seized', 'reference', 'synthetic'], default='',
+            help='Keep the packets and seal them as an exhibit when the capture ends, '
+                 'declaring where they came from. Without it only the analysis is kept.',
+        )
+        parser.add_argument('--case', default='', help='Working case label')
+        parser.add_argument('--fir', default='', help='FIR number')
+        parser.add_argument('--police-station', default='')
+        parser.add_argument('--seized-from', default='', help='Where the capture was taken')
+        parser.add_argument('--officer', default='', help='Username taking custody')
+
+    def _officer(self, username):
+        from django.contrib.auth import get_user_model
+
+        if not username:
+            return None
+        found = get_user_model().objects.filter(username=username).first()
+        if found is None:
+            raise CommandError(
+                f'No such user: {username}. Custody is attributed to an account that '
+                f'exists, not to a name typed at a console.')
+        return found
+
     def handle(self, *args, **opts):
         if not opts['count'] and not opts['duration']:
             raise CommandError('Specify --count or --duration so the capture terminates.')
@@ -45,6 +68,7 @@ class Command(BaseCommand):
         if not ok:
             raise CommandError(reason)
 
+        officer = self._officer(opts['officer'])
         mode = (f"monitoring, {opts['window']}s windows" if opts['window']
                 else 'recording, analysed at the end')
         self.stdout.write(self.style.WARNING(
@@ -81,6 +105,14 @@ class Command(BaseCommand):
             window_seconds=opts['window'],
             home_net=opts['home_net'],
             on_window=report if opts['window'] else None,
+            user=officer,
+            seal={
+                'provenance': opts['provenance'],
+                'case_reference': opts['case'],
+                'fir_number': opts['fir'],
+                'police_station': opts['police_station'],
+                'seized_from': opts['seized_from'],
+            } if opts['provenance'] else None,
         )
 
         self.stdout.write(self.style.SUCCESS(
@@ -90,3 +122,10 @@ class Command(BaseCommand):
             f"  Flows   : {flow_count}\n"
             f"  DNS     : {dns_count}"
         ))
+        if session.evidence:
+            self.stdout.write(self.style.SUCCESS(
+                f'  Exhibit : {session.evidence.exhibit_number}\n'
+                f'  SHA-256 : {session.evidence.sha256_hash}'))
+        else:
+            self.stdout.write(
+                '  Not sealed: the packets were not kept. Give --provenance to seal them.')

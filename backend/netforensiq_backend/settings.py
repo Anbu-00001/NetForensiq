@@ -20,6 +20,7 @@ import tempfile
 import secrets
 from datetime import timedelta
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 from .throttles import throttle_rates
@@ -37,6 +38,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # A generated ephemeral key keeps a fresh clone runnable; any real deployment
 # must set SECRET_KEY in .env, otherwise sessions and tokens reset on restart.
 SECRET_KEY = os.getenv('SECRET_KEY') or secrets.token_urlsafe(50)
+
+# Whoever knows this key can sign themselves in as anybody. The README's quick
+# start used to print one to copy, so those copies are refused, by name.
+if SECRET_KEY.strip().lower() in {
+    'change-me-before-real-use', 'change-me', 'changeme', 'secret', 'secret-key',
+    'your-secret-key', 'your-secret-key-here', 'django-insecure',
+}:
+    raise ImproperlyConfigured(
+        'SECRET_KEY is the placeholder from the documentation, which everybody can '
+        'read. Set your own, for example with: openssl rand -base64 48')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False') == 'True'
@@ -69,6 +80,9 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First, so that a health check is answered whatever HTTPS_ONLY and
+    # ALLOWED_HOSTS say about ordinary requests.
+    'netforensiq_backend.health.HealthCheckMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -149,7 +163,11 @@ else:
                 # reader blocks behind the analysis too.
                 'init_command': (
                     'PRAGMA journal_mode=WAL;'
-                    'PRAGMA synchronous=NORMAL;'
+                    # FULL, so that a commit is on the disk when it returns.
+                    # With NORMAL, SQLite may lose the last commits in a power
+                    # cut (sqlite.org/pragma.html#pragma_synchronous), and here
+                    # those are custody entries somebody was told were made.
+                    'PRAGMA synchronous=FULL;'
                 ),
                 'transaction_mode': 'IMMEDIATE',
             },
@@ -258,6 +276,14 @@ MEDIA_URL = 'media/'
 EVIDENCE_ROOT = MEDIA_ROOT / 'pcaps'
 CERTIFICATE_ROOT = MEDIA_ROOT / 'certificates'
 
+# Who sees which case: `open` (every approved account sees every case) or
+# `assigned` (only the officers on it, and administrators). evidence/access.py
+# says exactly what each one covers. Anything else is refused rather than read as
+# open, because a typing mistake here would show every case to everybody.
+CASE_ACCESS = os.getenv('CASE_ACCESS', 'open').strip().lower() or 'open'
+if CASE_ACCESS not in ('open', 'assigned'):
+    raise ImproperlyConfigured("CASE_ACCESS must be 'open' or 'assigned'.")
+
 # Encryption of the evidence store at rest. On by default: the first ingest
 # generates a 0600 key file beside the project unless a key is supplied.
 #
@@ -286,6 +312,11 @@ EVIDENCE_KEY_FILE = Path(os.getenv('EVIDENCE_KEY_FILE', BASE_DIR / '.evidence.ke
 # forge a package, so it is gitignored and dockerignored.
 PACKAGE_SIGNING_KEY = os.getenv('PACKAGE_SIGNING_KEY', '')
 
+# Database triggers that refuse to change or remove a custody entry, put in place
+# after every migrate (evidence/log_guard.py). Off only for the test suite, which
+# alters entries on purpose to see that the alteration is found.
+CUSTODY_LOG_GUARD = True
+
 # Signed update bundles (capture/updates.py): how new indicator feeds and engine
 # reference data cross an air gap. Everything an applied update leaves lives
 # under UPDATES_ROOT — on the data volume in a container, so it survives a
@@ -308,6 +339,7 @@ SIGNING_KEY_FILE = Path(os.getenv('SIGNING_KEY_FILE', BASE_DIR / '.signing.key')
 # temporary store below and deleted it when the command ended.
 is_testing = sys.argv[1:2] == ['test']
 if is_testing:
+    CUSTODY_LOG_GUARD = False
     EVIDENCE_KEY_FILE = Path(tempfile.gettempdir()) / 'netforensiq-test.key'
     SIGNING_KEY_FILE = Path(tempfile.gettempdir()) / 'netforensiq-test-signing.key'
 
@@ -385,7 +417,9 @@ REST_FRAMEWORK = {
     # Deny by default. Endpoints that must be public opt out explicitly with
     # permission_classes = [AllowAny]; nothing is exposed by forgetting to set it.
     'DEFAULT_PERMISSION_CLASSES': (
-        'rest_framework.permissions.IsAuthenticated',
+        # Approved, not merely signed in: a token outlives the approval that
+        # earned it (audit of 28 Dec 2026, bug 42).
+        'accounts.permissions.IsApproved',
     ),
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 50,

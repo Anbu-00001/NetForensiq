@@ -106,6 +106,23 @@ class IsExaminer(BasePermission):
         )
 
 
+class MayBeExaminer(IsExaminer):
+    """
+    IsExaminer, or somebody put on a case as its expert.
+
+    Which case is not known here; sign_part_b checks it. Without this the
+    capacity existed in the case file and could never be used (blind audit,
+    31 Oct 2026, L3).
+    """
+
+    def has_permission(self, request, view):
+        if super().has_permission(request, view):
+            return True
+        user = request.user
+        return bool(user and user.is_authenticated and user.is_approved
+                    and user.case_assignments.filter(role='expert').exists())
+
+
 class IsAdministrator(BasePermission):
     """
     Administrators only.

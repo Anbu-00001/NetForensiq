@@ -151,6 +151,7 @@ class FtpDecodeTests(TestCase):
             c2s(13, b'PASS hunter2\r\n'),
             s2c(39, b'230 logged in\r\n'),
             c2s(27, b'RETR customer-list.csv\r\n'),
+            s2c(54, b'150 opening\r\n226 done\r\n'),
         ])
 
     def test_the_exchange_is_read_back_as_commands(self):
@@ -188,7 +189,7 @@ class FtpDecodeTests(TestCase):
         client, server = self._session()
         decoded = protocols.decode(client, server, CPORT, SPORT)
         codes = [e['code'] for e in decoded['events'] if 'code' in e]
-        self.assertEqual(codes, ['220', '331', '230'])
+        self.assertEqual(codes, ['220', '331', '230', '150', '226'])
 
 
 class EncryptedTests(TestCase):
@@ -238,7 +239,10 @@ class GapDoesNotSwallowDataTests(TestCase):
         ])
         decoded = protocols.decode(client, server, CPORT, SPORT)
 
-        self.assertEqual(decoded['files_transferred'], ['customer-list.csv'])
+        # The server's answers were never captured, so neither the login nor the
+        # download can be called successful.
+        self.assertEqual(decoded['files_transferred'], [])
+        self.assertEqual(decoded['files_unconfirmed'], ['customer-list.csv'])
         self.assertFalse(decoded['reconstruction_complete'])
 
     def test_a_line_is_never_spliced_across_a_gap(self):
@@ -306,7 +310,8 @@ class TranscriptEndpointTests(TestCase):
         self.flow = Flow.objects.create(
             session=self.session, src_ip=CLIENT, dst_ip=SERVER,
             src_port=CPORT, dst_port=SPORT, protocol='TCP',
-            first_seen=now, last_seen=now,
+            # As the importer records it: when its first and last packets were seen.
+            first_seen=now - timezone.timedelta(seconds=30), last_seen=now,
         )
 
     def test_a_viewer_is_refused_and_told_why(self):
@@ -321,7 +326,9 @@ class TranscriptEndpointTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['protocol'], 'ftp')
-        self.assertEqual(response.data['accounts_used'], ['rakesh'])
+        # The capture ends before the server answers the password.
+        self.assertEqual(response.data['accounts_unconfirmed'], ['rakesh'])
+        self.assertEqual(response.data['accounts_used'], [])
         self.assertEqual(response.data['reassembly_policy'], 'first-arrival')
 
     def test_reading_a_conversation_is_recorded_against_the_exhibit(self):
@@ -434,7 +441,7 @@ class FastReaderAgreesWithScapyTests(TestCase):
         padded = frame + b'\x00' * (60 - len(frame))
         self.assertEqual(len(padded), 60)
 
-        record = reassembly._parse_tcp(padded, reassembly.LINKTYPE_ETHERNET, 1)
+        record = reassembly._parse_tcp(padded, reassembly.fastparse.DLT_ETHERNET, 1)
 
         self.assertEqual(record.payload, b'ABC',
                          'trailing Ethernet padding was appended to the stream')

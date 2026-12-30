@@ -923,7 +923,7 @@ class FslForwardingTests(TestCase):
 
     def test_preliminary_findings_are_not_offered_as_a_substitute(self):
         text = self._text()
-        self.assertIn('not a substitute for examination', text)
+        self.assertIn('not a substitute for examination', ' '.join(text.split()))
 
     def test_a_demonstration_exhibit_is_marked_do_not_forward(self):
         """An FSL must never be asked to examine demonstration data."""

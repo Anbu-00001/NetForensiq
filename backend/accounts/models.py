@@ -1,10 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
-from django.contrib.auth.models import AbstractUser
+from django.contrib.auth.models import AbstractUser, UserManager as DjangoUserManager
 from django.core.validators import RegexValidator
 from django.db import models
 from django.db.models.signals import post_init, post_save
 from django.dispatch import receiver
+
+
+class UserManager(DjangoUserManager):
+    def create_superuser(self, username, email=None, password=None, **extra):
+        """
+        The first administrator, made at the command line, can sign in. Whoever
+        can run manage.py could approve the account anyway; until 29 Dec 2026
+        it was refused as "pending Admin approval" with no administrator to
+        approve it (field audit of 9 Nov 2026, F-21).
+        """
+        extra.setdefault('role', 'admin')
+        extra.setdefault('is_approved', True)
+        return super().create_superuser(username, email, password, **extra)
 
 
 class User(AbstractUser):
@@ -29,6 +42,10 @@ class User(AbstractUser):
         choices=Role.choices,
         default=Role.VIEWER,
     )
+    # `manage.py createsuperuser` asks for these as well as the username.
+    REQUIRED_FIELDS = ['email', 'badge_id']
+    objects = UserManager()
+
     # A badge is copied into every custody entry the officer makes, and the entry's
     # hash joins its fields with '|'. If a badge could contain '|', the same hashed
     # text could be split into different fields (evidence/models.py, CustodyEvent).
@@ -82,6 +99,11 @@ class AuditLog(models.Model):
         LOGOUT = 'logout', 'Logout'
         REGISTER = 'register', 'Registration Submitted'
         APPROVE_USER = 'approve_user', 'User Approved'
+        REJECT_USER = 'reject_user', 'Application Rejected'
+        WITHDRAW_APPROVAL = 'withdraw_approval', 'Approval Withdrawn'
+        CHANGE_ROLE = 'change_role', 'Clearance Changed'
+        CHANGE_CASE = 'change_case', 'Case Created or Changed'
+        DELETE_SESSION = 'delete_session', 'Capture Analysis Deleted'
         VIEW_EVIDENCE = 'view_evidence', 'Evidence Viewed'
         VERIFY_EVIDENCE = 'verify_evidence', 'Evidence Integrity Verified'
         EXPORT_EVIDENCE = 'export_evidence', 'Evidence Exported'
@@ -122,19 +144,42 @@ class AuditLog(models.Model):
 @receiver(post_init, sender=User)
 def _remember_approval_state(sender, instance, **kwargs):
     instance._was_approved = instance.is_approved
+    instance._was_role = instance.role
 
 
 @receiver(post_save, sender=User)
 def _record_approval_change(sender, instance, created, **kwargs):
     was = False if created else getattr(instance, '_was_approved', False)
-    if instance.is_approved and not was:
+    if instance.is_approved != was:
+        # `user` is who acted, as in every other row. It used to be the account
+        # that was approved, so the log named the applicant as the approver
+        # (audit of 28 Dec 2026, bug 43). A caller that knows who is acting
+        # sets `_decided_by`; without it the row says that it is not known.
+        actor = getattr(instance, '_decided_by', None)
+        if actor is None and instance.is_approved:
+            actor = instance.approved_by
         AuditLog.objects.create(
-            user=instance,
+            user=actor,
             username_attempted=instance.username,
-            action=AuditLog.Action.APPROVE_USER,
+            action=(AuditLog.Action.APPROVE_USER if instance.is_approved
+                    else AuditLog.Action.WITHDRAW_APPROVAL),
             detail=(
-                f'Account approved: {instance.username} '
-                f'(badge {instance.badge_id or "—"}, role {instance.role})'
+                f'Account {"approved" if instance.is_approved else "approval withdrawn"}: '
+                f'{instance.username} '
+                f'(badge {instance.badge_id or "—"}, role {instance.role}) '
+                f'by {actor.username if actor else "someone outside the application"}'
             ),
         )
     instance._was_approved = instance.is_approved
+    # Clearance decides who may certify, and a change to it left no trace.
+    was_role = instance.role if created else getattr(instance, '_was_role', instance.role)
+    if instance.role != was_role:
+        actor = getattr(instance, '_decided_by', None)
+        AuditLog.objects.create(
+            user=actor, username_attempted=instance.username,
+            action=AuditLog.Action.CHANGE_ROLE,
+            detail=(f'Clearance of {instance.username} (badge {instance.badge_id or "—"}) changed '
+                    f'from {was_role} to {instance.role} by '
+                    f'{actor.username if actor else "someone outside the application"}'),
+        )
+    instance._was_role = instance.role

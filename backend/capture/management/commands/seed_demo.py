@@ -223,6 +223,18 @@ class Command(BaseCommand):
             'department': 'Demonstration — awaiting approval',
             'role': 'investigator',
         }
+        # A real officer may already be called "investigator". Everything below
+        # acts in the name of these accounts, down to signing a certificate.
+        taken = [
+            u.username for u in User.objects.filter(
+                username__in=[s['username'] for s in [*DEMO_ACCOUNTS, pending]])
+            if not u.badge_id.startswith('DEMO-')
+        ]
+        if taken:
+            raise CommandError(
+                f'Accounts named {", ".join(taken)} exist and are not demonstration '
+                f'accounts. Demonstration data is seeded in the name of those accounts, '
+                f'so it is not added here. Use a separate database.')
         for spec in [*DEMO_ACCOUNTS, pending]:
             user, created = User.objects.get_or_create(
                 username=spec['username'],
@@ -354,11 +366,22 @@ class Command(BaseCommand):
         # exhibits. link_evidence_to_case refuses to overwrite what an exhibit
         # was sealed bearing, so this cannot quietly rewrite provenance.
         if primary is not None:
-            for record in EvidenceRecord.objects.filter(case__isnull=True):
+            for record in self._exhibits().filter(case__isnull=True):
                 try:
                     link_evidence_to_case(record, primary, actor=officer)
                 except ValueError as exc:
                     self.stdout.write(self.style.WARNING(f'  ! {exc}'))
+
+    @staticmethod
+    def _exhibits():
+        """
+        The exhibits this command sealed, and no others.
+
+        It used to file every exhibit without a case under the demonstration
+        case, and to certify the oldest one in the store, whoever had sealed it
+        (audit of 28 Dec 2026, bug 19).
+        """
+        return EvidenceRecord.objects.filter(case_reference=DEMO_CASE_REFERENCE)
 
     def _reference_captures(self):
         directory = Path(settings.BASE_DIR) / 'reference_captures'
@@ -376,7 +399,7 @@ class Command(BaseCommand):
         return out
 
     def _import_one(self, path, officer):
-        if EvidenceRecord.objects.filter(original_filename=path.name).exists():
+        if self._exhibits().filter(original_filename=path.name).exists():
             self.stdout.write(f'  · {path.name} already sealed')
             return
 
@@ -409,7 +432,8 @@ class Command(BaseCommand):
         )
 
     def _analyse_all(self):
-        for session in CaptureSession.objects.filter(detections__isnull=True).distinct():
+        for session in CaptureSession.objects.filter(
+                evidence__in=self._exhibits(), detections__isnull=True).distinct():
             summary = analyse_session(session)
             self.stdout.write(
                 f"  ✓ analysed '{session.name}' → {summary['total']} finding(s)"
@@ -423,11 +447,11 @@ class Command(BaseCommand):
         integrity re-check and the PDF render all live in evidence/service.py,
         and a demo that skips them is a demo of something else.
         """
-        if Section63Certificate.objects.exists():
+        if Section63Certificate.objects.filter(evidence__in=self._exhibits()).exists():
             self.stdout.write('  · certificate already issued')
             return
 
-        records = list(EvidenceRecord.objects.order_by('created_at'))
+        records = list(self._exhibits().order_by('created_at'))
         if not records:
             return
 
@@ -477,11 +501,15 @@ class Command(BaseCommand):
 
     def _report(self):
         self.stdout.write(self.style.SUCCESS('\nSeeded:'))
-        self.stdout.write(f'  exhibits     {EvidenceRecord.objects.count()}')
-        self.stdout.write(f'  captures     {CaptureSession.objects.count()}')
-        self.stdout.write(f'  findings     {Detection.objects.count()}')
-        self.stdout.write(f'  certificates {Section63Certificate.objects.count()}')
-        for record in EvidenceRecord.objects.all():
+        ours = self._exhibits()
+        self.stdout.write(f'  exhibits     {ours.count()}')
+        self.stdout.write(
+            f'  captures     {CaptureSession.objects.filter(evidence__in=ours).count()}')
+        self.stdout.write(
+            f'  findings     {Detection.objects.filter(session__evidence__in=ours).count()}')
+        self.stdout.write(
+            f'  certificates {Section63Certificate.objects.filter(evidence__in=ours).count()}')
+        for record in ours:
             self.stdout.write(
                 f'  {record.exhibit_number} · {record.get_provenance_display()}'
             )

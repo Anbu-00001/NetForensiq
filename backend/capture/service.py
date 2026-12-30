@@ -2,17 +2,22 @@
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone as dt_timezone
 
 from django.utils import timezone
 from django.db import transaction
 
 from scapy.all import sniff, conf
-from scapy.utils import PcapReader
 
 from . import fastparse
+from .capfile import CaptureFile, coverage
+from .detection import claim_of, validate_home_net
 from .models import CaptureSession, Flow, DNSRecord
 from .processor import FlowAggregator
+from .recorder import Recorder
+
+NAME_LENGTH = CaptureSession._meta.get_field('name').max_length
 
 
 def resolve_interface(index_or_name):
@@ -21,6 +26,11 @@ def resolve_interface(index_or_name):
         return conf.ifaces.dev_from_index(int(index_or_name))
     except (ValueError, KeyError):
         return index_or_name
+
+
+# 1 Jan 9999. A later time, which only a damaged or crafted file holds, cannot be
+# stored, and one such packet used to stop the whole import.
+LAST_TIME = 253370764800
 
 
 def _utc(ts):
@@ -108,14 +118,13 @@ def write_dns_records(session, dns_records, flow_ids, batch=PERSIST_BATCH_FLOWS)
 
 
 @transaction.atomic
-def persist_results(session, flows, dns_records, aggregator):
+def persist_results(session, flows, dns_records, aggregator, finished=True):
     """
     Write aggregated flows and DNS records into the database in bulk.
 
-    The whole-session path, used by live capture: a window's worth of flows is
-    small, it is replaced wholesale every window, and one transaction is the
-    right shape for that. The import path writes in batches as it reads —
-    see `_import_from`.
+    The whole-session path, used by a live capture that is analysed once at the
+    end. A watch writes what changed (`_LiveStore`), and an import writes in
+    batches as it reads (`_import_from`).
     """
     flow_ids = {}
     dns_uids = aggregator.dns_flow_uids
@@ -125,7 +134,7 @@ def persist_results(session, flows, dns_records, aggregator):
             session, flows[start:start + PERSIST_BATCH_FLOWS], dns_uids, flow_ids)
 
     dns_count = write_dns_records(session, dns_records, flow_ids)
-    record_totals(session, aggregator, flow_count)
+    record_totals(session, aggregator, flow_count, finished=finished)
     return flow_count, dns_count
 
 
@@ -151,7 +160,7 @@ def record_totals(session, aggregator, flow_count, finished=True):
     # here writes back the progress figures as they were before the import
     # started and erases every report it made.
     fields = ['packet_count', 'byte_count', 'flow_count', 'capture_start',
-              'capture_end']
+              'capture_end', 'unread']
     if finished:
         session.ended_at = timezone.now()
         session.state = CaptureSession.State.COMPLETED
@@ -170,47 +179,49 @@ def _read_into(aggregator, path, on_tick=None):
     """
     Feed every packet in a capture file to the aggregator.
 
-    Two routes, and the choice is made on one question: can `fastparse` read
-    this file's link layer?
+    Returns what was not read, for CaptureSession.unread: [] when it all was.
 
-    * **It can** — the overwhelmingly common case, Ethernet and the raw-IP and
-      Linux-cooked variants — and the frames go straight from disk to the flow
-      model without a scapy object being built. On a 2.27 M-packet capture
-      that is the difference between reading the file in seconds and reading
-      it in minutes.
+    Two routes, chosen by one question: can `fastparse` read this packet's link
+    layer? Ethernet, raw IP and Linux-cooked frames go straight from disk to
+    the flow model without a scapy object being built; on a 2.27 M-packet
+    capture that is the difference between seconds and minutes. Anything else
+    goes through scapy's general dissector, slower and correct.
 
-    * **It cannot** — an unusual link type — and the whole file goes through
-      scapy's general dissector instead, exactly as it always did. Slower, and
-      correct, which is the right way round for that trade: a capture format
-      we have not taught the fast reader must not be parsed by guessing.
-
-    The fallback is per file rather than per packet on purpose. A file half
-    parsed by each reader would be a file whose findings depend on which
-    packets happened to be readable, and that is not a property anyone can
-    testify to.
+    The choice is made per link type, which in pcapng belongs to the interface.
+    It used to be made once per file from its first interface, and packets from
+    a second one of another type vanished uncounted (audit of 28 Dec 2026, bug
+    57). Every packet of one interface still takes the same route, so findings
+    never depend on which packets happened to be readable. A link type neither
+    can read is counted and reported.
 
     `on_tick`, if given, is called every TICK_PACKETS packets. The import path
     uses it to write out the flows that can no longer change and to report how
     far it has got; nothing in the reading itself depends on it.
     """
-    linktype = fastparse.linktype_of(path)
     tick_at = TICK_PACKETS if on_tick else 0
+    fast, dissectors = {}, {}
 
-    if linktype is not None and fastparse.supports(linktype):
-        process_frame = aggregator.process_frame
-        for data, timestamp, frame_linktype in fastparse.iter_frames(path):
-            process_frame(data, timestamp, frame_linktype)
+    with CaptureFile(path) as capture:
+        for data, timestamp, linktype, wire_length in capture:
+            if not 0 <= timestamp < LAST_TIME:
+                aggregator.skipped['impossible time'] += 1
+                continue
+            if linktype not in fast:
+                fast[linktype] = fastparse.supports(linktype)
+                dissectors[linktype] = conf.l2types.num2layer.get(linktype)
+            if fast[linktype]:
+                aggregator.process_frame(data, timestamp, linktype, wire_length)
+            elif dissectors[linktype] is not None:
+                packet = dissectors[linktype](data)
+                packet.time, packet.wirelen = timestamp, wire_length
+                aggregator.process(packet)
+            else:
+                aggregator.skipped[f'link type {linktype}'] += 1
             if tick_at and aggregator.total_packets >= tick_at:
                 on_tick()
                 tick_at = aggregator.total_packets + TICK_PACKETS
-        return
 
-    with PcapReader(str(path)) as reader:
-        for pkt in reader:
-            aggregator.process(pkt)
-            if tick_at and aggregator.total_packets >= tick_at:
-                on_tick()
-                tick_at = aggregator.total_packets + TICK_PACKETS
+    return coverage(capture.problems, aggregator.skipped, aggregator.cut_to_length)
 
 
 def _analyse_after_ingest(session):
@@ -241,19 +252,44 @@ def _analyse_after_ingest(session):
     which is the only path watching something that is still happening.
     """
     from .detection import analyse_session
-    return analyse_session(session, dispatch_alerts=False)
+    return analyse_session(session, dispatch_alerts=False,
+                           actor=session.evidence.collected_by if session.evidence else None)
 
 
 def _fail(session, exc):
+    """
+    Record that this capture was not examined to the end, whatever the reason.
+
+    Named fields: after a database error the rest of the object may be exactly
+    what could not be saved.
+    """
     session.state = CaptureSession.State.FAILED
-    session.error_message = str(exc)
+    session.error_message = (str(exc) if str(exc) else type(exc).__name__)[:2000]
     session.ended_at = timezone.now()
-    session.save()
+    session.save(update_fields=['state', 'error_message', 'ended_at'])
+
+
+@contextmanager
+def _failing(session):
+    """
+    Mark the session failed if anything inside goes wrong.
+
+    MemoryError is an Exception, so the import's own ceiling is covered. A
+    capture whose analysis step raised used to stay "running", or "completed"
+    with no findings, which reads as a clean result (audit of 28 Dec 2026, bugs
+    12, 24 and 35).
+    """
+    try:
+        yield
+    except Exception as exc:
+        _fail(session, exc)
+        raise
 
 
 def run_live_capture(interface, packet_count=0, duration=0, bpf_filter='',
                      name=None, user=None, window_seconds=0, home_net='',
-                     on_window=None, should_stop=None, on_session=None):
+                     on_window=None, should_stop=None, on_session=None,
+                     seal=None):
     """
     Sniff live traffic and persist the resulting flows.
 
@@ -288,35 +324,71 @@ def run_live_capture(interface, packet_count=0, duration=0, bpf_filter='',
     `on_session` fires once, as soon as the row exists, so a caller can report
     which session it is watching without waiting a whole window for the first
     result.
+
+    `seal` holds the arguments for taking the packets into evidence, with at
+    least `provenance`. With it, every packet is also written to a capture file
+    and that file is sealed as an exhibit when the capture ends; see
+    `capture.recorder`. Without it nothing is kept but the analysis, and the
+    session has no exhibit behind it.
     """
+    home_net = validate_home_net(home_net)
     iface = resolve_interface(interface)
 
     session = CaptureSession.objects.create(
-        name=name or f"Live capture {timezone.now():%Y-%m-%d %H:%M:%S}",
+        name=(name or f"Live capture {timezone.now():%Y-%m-%d %H:%M:%S}")[:NAME_LENGTH],
         source_type=CaptureSession.Source.LIVE,
         interface=str(iface),
         bpf_filter=bpf_filter,
         state=CaptureSession.State.RUNNING,
         started_by=user,
-        home_net=home_net or '',
+        home_net=home_net,
     )
 
     if on_session:
         on_session(session)
 
-    if window_seconds > 0:
-        return _run_live_monitor(session, iface, packet_count, duration,
-                                 bpf_filter, window_seconds, on_window,
-                                 should_stop)
+    recorder = Recorder() if seal else None
+    try:
+        with _failing(session):
+            if window_seconds > 0:
+                counts = _run_live_monitor(
+                    session, iface, packet_count, duration, bpf_filter,
+                    window_seconds, on_window, should_stop, recorder)
+            else:
+                counts = _run_live_once(
+                    session, iface, packet_count, duration, bpf_filter, recorder)
+    finally:
+        # The packets are sealed even if the analysis failed. The traffic will
+        # not come again, and the analysis can be run again from the exhibit.
+        if recorder:
+            recorder.seal(session, user=user, bpf_filter=bpf_filter, **seal)
+    mark_completed(session)
+    return session, counts
 
+
+def _live_coverage(aggregator):
+    """What a live capture did not read, including what it cannot know."""
+    return coverage([], aggregator.skipped, aggregator.cut_to_length) + [{
+        'code': 'live', 'count': None, 'level': 'note',
+        'text': ('This was captured live. Packets that the operating system or the '
+                 'network interface dropped before they reached NetForensiq are not '
+                 'counted.'),
+    }]
+
+
+def _run_live_once(session, iface, packet_count, duration, bpf_filter, recorder):
+    """Record until the limit is reached, then analyse once."""
     aggregator = FlowAggregator()
+    receive = recorder.wrap(aggregator.process) if recorder else aggregator.process
 
     try:
         sniff_kwargs = {
             'iface': iface,
-            'prn': aggregator.process,
+            'prn': receive,
             'store': False,
         }
+        if recorder:
+            sniff_kwargs['stop_filter'] = lambda _packet: recorder.full
         if packet_count:
             sniff_kwargs['count'] = packet_count
         if duration:
@@ -328,45 +400,149 @@ def run_live_capture(interface, packet_count=0, duration=0, bpf_filter='',
 
     except KeyboardInterrupt:
         pass
-    except Exception as exc:
-        _fail(session, exc)
-        raise
 
     flows, dns_records = aggregator.finalize()
-    counts = persist_results(session, flows, dns_records, aggregator)
+    session.unread = _live_coverage(aggregator)
+    counts = persist_results(session, flows, dns_records, aggregator, finished=False)
     _analyse_after_ingest(session)
-    return session, counts
+    return counts
 
 
-def _fingerprint(finding):
+class _Announcements:
     """
-    What makes two findings across two windows 'the same finding'.
+    Which findings of a live watch have been announced, and to whom.
 
-    The rule that fired, who it is about, and what it said. Matching on the
-    database id would alert again every window, because each pass rewrites the
-    rows; matching on the claim does not.
+    "The same finding" is the rule, the host, the peer and the port
+    (`detection.claim_of`), without the figures. The title used to be part of it,
+    and a title such as "failed to connect to 31 host+port combinations" changes
+    in every window that a scan goes on, so one scan was announced again and
+    again. A finding is announced a second time only if its severity has risen.
+
+    A finding counts as announced once a sink has taken it. One that could not
+    be delivered was marked as announced and never sent again (audit of 28 Dec
+    2026, bug 36); it is now offered again, to the sink that missed it.
     """
-    return (finding.rule_id, finding.subject_ip, finding.title)
+
+    def __init__(self):
+        self.severity = {}      # claim -> the severity rank it was announced at
+        # destination -> claims it has not taken; None stands for every sink.
+        self.owed = {}
+
+    def fresh(self, findings):
+        return [f for f in findings
+                if f.severity_rank > self.severity.get(claim_of(f), -1)]
+
+    def send(self, findings, fresh, session):
+        from .alerting import dispatch
+
+        results = []
+        for destination in list(self.owed):
+            claims = self.owed.pop(destination)
+            late = [f for f in findings if claim_of(f) in claims and f not in fresh]
+            if late:
+                results += self._note(late, dispatch(
+                    late, session=session, **({'only': destination} if destination else {})))
+        if fresh:
+            results += self._note(fresh, dispatch(fresh, session=session))
+        for finding in fresh:
+            claim = claim_of(finding)
+            self.severity[claim] = max(self.severity.get(claim, -1), finding.severity_rank)
+        return results
+
+    def _note(self, findings, results):
+        missed = [result.destination for result in results if not result.ok]
+        if results and len(missed) == len(results):
+            missed = [None]
+        for destination in missed:
+            self.owed.setdefault(destination, set()).update(claim_of(f) for f in findings)
+        return results
+
+
+class _LiveStore:
+    """
+    The rows of a live watch, brought up to date in place.
+
+    Every window used to delete the session's flows and write them all again.
+    The findings went with them, and the officers' decisions on the findings
+    (audit of 28 Dec 2026, bug 16), and at 60,000 conversations one window took
+    23 seconds of writing (bug 37). Now a window writes the conversations that
+    changed in it. Rows keep their ids, so a page that is open on one stays valid.
+    """
+
+    # Everything the aggregator produces. What analysis writes (risk_score,
+    # is_analyzed) is not among them and keeps its value.
+    KEPT = {'id', 'session', 'risk_score', 'is_analyzed'}
+
+    def __init__(self, session, aggregator):
+        self.session, self.aggregator = session, aggregator
+        self.seen, self.keys, self.names = {}, {}, {}
+        self.flow_total = 0
+        self.columns = [f.name for f in Flow._meta.concrete_fields
+                        if f.name not in self.KEPT]
+
+    def update(self):
+        records, ended, names = self.aggregator.changes(self.seen)
+        for start in range(0, len(records), PERSIST_BATCH_FLOWS):
+            self._write(records[start:start + PERSIST_BATCH_FLOWS])
+        self._write_names(names)
+        needed = self.aggregator.dns_flow_uids
+        for uid in ended:
+            if uid not in needed:
+                self.keys.pop(uid, None)
+        self.session.unread = _live_coverage(self.aggregator)
+        record_totals(self.session, self.aggregator, self.flow_total, finished=False)
+        return self.flow_total, len(self.names)
+
+    @transaction.atomic
+    def _write(self, records):
+        new, old = [], []
+        for record in records:
+            uid, flow = _flow_model(self.session, record)
+            flow.pk = self.keys.get(uid)
+            (old if flow.pk else new).append((uid, flow))
+        if old:
+            Flow.objects.bulk_create(
+                [flow for _, flow in old], batch_size=500, update_conflicts=True,
+                unique_fields=['id'], update_fields=self.columns)
+        if new:
+            created = Flow.objects.bulk_create([flow for _, flow in new], batch_size=500)
+            for (uid, _), flow in zip(new, created):
+                self.keys[uid] = flow.pk
+        self.flow_total += len(new)
+
+    @transaction.atomic
+    def _write_names(self, names):
+        for record in names:
+            record = dict(record)
+            index, uid = record.pop('index'), record.pop('flow_uid', None)
+            if index in self.names:
+                DNSRecord.objects.filter(pk=self.names[index]).update(
+                    response_ip=record['response_ip'])
+            else:
+                self.names[index] = DNSRecord.objects.create(
+                    session=self.session, flow_id=self.keys.get(uid), **record).pk
 
 
 def _run_live_monitor(session, iface, packet_count, duration, bpf_filter,
-                      window_seconds, on_window, should_stop=None):
+                      window_seconds, on_window, should_stop=None, recorder=None):
     """The monitoring loop. See run_live_capture for why it is shaped this way."""
     from scapy.sendrecv import AsyncSniffer
 
-    from .alerting import dispatch
     from .detection import analyse_session
 
     aggregator = FlowAggregator(thread_safe=True)
+    store = _LiveStore(session, aggregator)
+    announcements = _Announcements()
+    receive = recorder.wrap(aggregator.process) if recorder else aggregator.process
 
-    sniff_kwargs = {'iface': iface, 'prn': aggregator.process, 'store': False}
+    sniff_kwargs = {'iface': iface, 'prn': receive, 'store': False}
     if bpf_filter:
         sniff_kwargs['filter'] = bpf_filter
 
     sniffer = AsyncSniffer(**sniff_kwargs)
     sniffer.start()
 
-    already_alerted = set()
+    counts = (0, 0)
     started = time.monotonic()
     windows = 0
 
@@ -387,34 +563,34 @@ def _run_live_monitor(session, iface, packet_count, duration, bpf_filter,
             stopping = bool(should_stop and should_stop())
             windows += 1
 
-            flows, dns_records = aggregator.finalize()
-            # Replace rather than append. The aggregator holds the whole
-            # session, so appending would duplicate every flow seen so far on
-            # every pass.
-            session.flows.all().delete()
-            persist_results(session, flows, dns_records, aggregator)
+            counts = store.update()
+            summary = analyse_session(session, dispatch_alerts=False, still_growing=True)
 
-            summary = analyse_session(session, dispatch_alerts=False)
-
-            fresh = [f for f in session.detections.all()
-                     if _fingerprint(f) not in already_alerted]
-            deliveries = dispatch(fresh, session=session) if fresh else []
-            already_alerted.update(_fingerprint(f) for f in fresh)
+            findings = list(session.detections.select_related('flow'))
+            fresh = announcements.fresh(findings)
+            deliveries = announcements.send(findings, fresh, session)
 
             if on_window:
                 on_window({
                     'window': windows,
                     'elapsed_seconds': round(time.monotonic() - started, 1),
                     'packets': aggregator.total_packets,
-                    'flows': len(flows),
+                    'flows': counts[0],
                     'findings_total': summary['total'],
                     'findings_new': len(fresh),
                     'new': [f.title for f in fresh],
                     'alerts': [d.as_dict() for d in deliveries],
                 })
 
-            if stopping:
+            if stopping or (recorder and recorder.full):
                 break
+            # The thread ends by itself only when the interface went away. Left
+            # unnoticed, the watch would go on reporting quiet windows.
+            thread = getattr(sniffer, 'thread', None)
+            if thread is not None and not thread.is_alive():
+                raise RuntimeError(
+                    f'The interface {iface} stopped delivering packets, so the watch '
+                    f'ended. What was captured before that is recorded.')
             if duration and (time.monotonic() - started) >= duration:
                 break
             if packet_count and aggregator.total_packets >= packet_count:
@@ -430,11 +606,10 @@ def _run_live_monitor(session, iface, packet_count, duration, bpf_filter,
         except Exception:
             pass
 
-    flows, dns_records = aggregator.finalize()
-    session.flows.all().delete()
-    counts = persist_results(session, flows, dns_records, aggregator)
-    analyse_session(session, dispatch_alerts=False)
-    return session, counts
+    # What arrived after the last window closed.
+    counts = store.update()
+    analyse_session(session, dispatch_alerts=False, still_growing=True)
+    return counts
 
 
 def run_pcap_import(pcap_path, name=None, user=None, session=None, home_net='',
@@ -472,23 +647,48 @@ def create_import_session(recorded_path, name=None, user=None, home_net='',
     `recorded_path` is what goes in the session record: the exhibit's place in
     the evidence store, not the temporary file it may be decrypted into, which
     will not exist by the time anyone reads the session back.
+
+    Raises ValueError if the monitored network cannot be read.
     """
+    home_net = validate_home_net(home_net)
     return CaptureSession.objects.create(
-        name=name or f"PCAP import {timezone.now():%Y-%m-%d %H:%M:%S}",
+        name=(name or f"PCAP import {timezone.now():%Y-%m-%d %H:%M:%S}")[:NAME_LENGTH],
         source_type=CaptureSession.Source.PCAP,
         pcap_filename=str(recorded_path),
         state=CaptureSession.State.RUNNING,
         started_by=user,
-        home_net=home_net or '',
+        home_net=home_net,
         evidence=evidence,
     )
+
+
+def _start_over(session):
+    """
+    Remove what an earlier run of this import left behind.
+
+    Importing again after a failure added to the flows already there, so 5
+    became 10 while the recorded count stayed 5 (audit of 28 Dec 2026, bug 24).
+    An import that finished has findings officers may have decided on; the
+    `run_import` command refuses to run over one of those.
+    """
+    session.detections.all().delete()
+    session.dns_records.all().delete()
+    session.flows.all().delete()
+    session.state = CaptureSession.State.RUNNING
+    session.error_message, session.ended_at, session.unread = '', None, None
+    session.save(update_fields=['state', 'error_message', 'ended_at', 'unread'])
 
 
 def _import_from(plaintext_path, recorded_path, name, user, session, home_net,
                  evidence):
     session = session or create_import_session(
         recorded_path, name=name, user=user, home_net=home_net, evidence=evidence)
+    with _failing(session):
+        return _read_and_analyse(session, plaintext_path)
 
+
+def _read_and_analyse(session, plaintext_path):
+    _start_over(session)
     aggregator = FlowAggregator()
     progress = _Progress(session, aggregator, plaintext_path)
     written = {'flows': 0}
@@ -499,13 +699,9 @@ def _import_from(plaintext_path, recorded_path, name, user, session, home_net,
         written['flows'] += _write_drained(session, aggregator, flow_ids)
         progress.report(CaptureSession.Stage.READING, written['flows'])
 
-    try:
-        _read_into(aggregator, plaintext_path, on_tick=tick)
-        written['flows'] += _write_drained(session, aggregator, flow_ids, force=True)
-        dns_count = write_dns_records(session, aggregator.dns_output(), flow_ids)
-    except Exception as exc:
-        _fail(session, exc)
-        raise
+    session.unread = _read_into(aggregator, plaintext_path, on_tick=tick)
+    written['flows'] += _write_drained(session, aggregator, flow_ids, force=True)
+    dns_count = write_dns_records(session, aggregator.dns_output(), flow_ids)
 
     # The totals are recorded now — they are true now — but the session is
     # not called finished until the rules have run. See `record_totals`.

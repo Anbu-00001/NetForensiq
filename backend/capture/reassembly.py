@@ -39,9 +39,10 @@ a working table full of message bodies is a second copy of the intercepted
 material, in a place with weaker handling than the exhibit it came from.
 """
 
-import socket
-import struct
 from dataclasses import dataclass, field
+
+from . import fastparse
+from .capfile import CaptureFile
 
 SEQ_SPACE = 1 << 32
 SEQ_HALF = 1 << 31
@@ -92,6 +93,9 @@ class Stream:
     # Contiguous runs of recovered bytes as (offset, data). More than one run
     # means the capture has holes in it.
     runs: list = field(default_factory=list)
+    # For each run, the number of the packet each byte came from. It is what
+    # lets the two directions be put in the order they were said.
+    packet_of: list = field(default_factory=list)
     gaps: list = field(default_factory=list)
     conflicts: list = field(default_factory=list)
     retransmissions: int = 0
@@ -144,9 +148,14 @@ class Stream:
         return notes
 
 
-def _relative(seq, base):
-    """Sequence number as an offset from `base`, across the 32-bit wrap."""
-    return (seq - base) % SEQ_SPACE
+def _distance(seq, reference):
+    """
+    How far `seq` lies after `reference`, negative if before it.
+
+    Signed, because sequence numbers wrap: read unsigned, a segment one packet
+    early became a four-gigabyte gap (audit of 28 Dec 2026, bug 25).
+    """
+    return (seq - reference + SEQ_SPACE // 2) % SEQ_SPACE - SEQ_SPACE // 2
 
 
 class _DirectionBuilder:
@@ -156,12 +165,19 @@ class _DirectionBuilder:
         self.segments = []      # (relative_seq, data, packet_index)
         self.base = None
         self.saw_syn = False
+        self.furthest = 0       # the largest offset so far, to unwrap against
 
     def note_syn(self, seq):
         # The SYN consumes one sequence number, so the first data byte is at
         # ISN + 1. Getting this wrong shifts the entire stream by one byte,
         # which is invisible in text and fatal in a binary.
-        self.base = (seq + 1) % SEQ_SPACE
+        base = (seq + 1) % SEQ_SPACE
+        if self.base is not None and self.segments:
+            # Data arrived ahead of the SYN: move it onto the real origin.
+            shift = _distance(self.base, base)
+            self.segments = [(o + shift, d, i) for o, d, i in self.segments]
+            self.furthest += shift
+        self.base = base
         self.saw_syn = True
 
     def add(self, seq, data, packet_index):
@@ -172,7 +188,17 @@ class _DirectionBuilder:
             # first data byte we did see and say so, rather than pretending
             # offset 0 is the start of the conversation.
             self.base = seq
-        self.segments.append((_relative(seq, self.base), data, packet_index))
+        # Measured from the furthest point reached, so a stream longer than the
+        # 32-bit space keeps counting upwards.
+        offset = self.furthest + _distance(seq, (self.base + self.furthest) % SEQ_SPACE)
+        if self.saw_syn and offset < 0:
+            # Before the first byte of the conversation: a keep-alive probe
+            # re-sends the octet before the window (RFC 9293 s.3.8.4).
+            data, offset = data[-offset:], 0
+            if not data:
+                return
+        self.furthest = max(self.furthest, offset)
+        self.segments.append((offset, data, packet_index))
 
     def build(self, stream):
         stream.started_mid_stream = not self.saw_syn and bool(self.segments)
@@ -182,6 +208,10 @@ class _DirectionBuilder:
         # Stable sort: equal offsets keep capture order, which is what makes
         # "first arrival" mean the first one on the wire.
         self.segments.sort(key=lambda s: s[0])
+        if self.segments[0][0] < 0:
+            # No SYN, and an earlier segment arrived later: count from it.
+            first = self.segments[0][0]
+            self.segments = [(o - first, d, i) for o, d, i in self.segments]
 
         # written[offset] -> (byte, packet_index), built as runs.
         recovered = bytearray()
@@ -200,6 +230,7 @@ class _DirectionBuilder:
                 # than joining across bytes nobody captured.
                 if recovered:
                     runs.append((origin, bytes(recovered)))
+                    stream.packet_of.append(provenance)
                 stream.gaps.append(Gap(end_of_recovered, offset - end_of_recovered))
                 recovered = bytearray()
                 provenance = []
@@ -237,6 +268,7 @@ class _DirectionBuilder:
 
         if recovered:
             runs.append((origin, bytes(recovered)))
+            stream.packet_of.append(provenance)
 
         stream.runs = runs
         stream.bytes_recovered = sum(len(run[1]) for run in runs)
@@ -321,25 +353,6 @@ def reassemble(packets, four_tuple):
 # only the transcript is affected, and the caller is told the scan stopped.
 MAX_PACKETS_SCANNED = 2_000_000
 
-# Link types we know how to strip. Anything else is refused by name rather
-# than parsed hopefully — misreading the link layer shifts every offset after
-# it and produces a transcript made of the wrong bytes.
-LINKTYPE_ETHERNET = 1
-LINKTYPE_RAW_IPV4 = 101
-LINKTYPE_LINUX_SLL = 113
-LINKTYPE_RAW = 12
-LINKTYPE_LOOPBACK = 0
-# DLT_IPV4 / DLT_IPV6. What scapy writes when handed bare IP packets, so any
-# capture produced without a link layer arrives with one of these.
-LINKTYPE_IPV4 = 228
-LINKTYPE_IPV6 = 229
-
-ETHERTYPE_IPV4 = 0x0800
-ETHERTYPE_IPV6 = 0x86DD
-ETHERTYPE_VLAN = 0x8100
-ETHERTYPE_QINQ = 0x88A8
-
-IPPROTO_TCP = 6
 TCP_SYN = 0x02
 
 
@@ -347,130 +360,45 @@ class UnsupportedCapture(Exception):
     """The capture's link layer is one this reader will not guess at."""
 
 
-def _strip_link_layer(raw, linktype):
-    """Return (ethertype, offset) for the IP header, or (None, 0)."""
-    if linktype == LINKTYPE_IPV4:
-        return ETHERTYPE_IPV4, 0
-    if linktype == LINKTYPE_IPV6:
-        return ETHERTYPE_IPV6, 0
-    if linktype in (LINKTYPE_RAW_IPV4, LINKTYPE_RAW):
-        # DLT_RAW carries either, distinguished only by the version nibble.
-        version = (raw[0] >> 4) if raw else 0
-        return ({4: ETHERTYPE_IPV4, 6: ETHERTYPE_IPV6}.get(version), 0)
+def _parse_tcp(raw, linktype, index):
+    """
+    One packet as a Record, or None if it is not TCP over IP.
 
-    if linktype == LINKTYPE_LOOPBACK:
-        # 4-byte host-order address family. 2 is AF_INET everywhere; AF_INET6
-        # differs per platform, so only v4 is claimed.
-        if len(raw) < 4:
-            return None, 0
-        family = struct.unpack('<I', raw[:4])[0]
-        return (ETHERTYPE_IPV4 if family == 2 else None), 4
+    Read by `fastparse`, the reader that built the flow table, so the two cannot
+    disagree about which packets belong to a conversation. This module had a
+    second header parser that knew fewer link types and no IPv6 extension
+    headers.
 
-    if linktype == LINKTYPE_LINUX_SLL:
-        if len(raw) < 16:
-            return None, 0
-        return struct.unpack('!H', raw[14:16])[0], 16
-
-    if linktype != LINKTYPE_ETHERNET:
+    The payload is cut to the length the IP header gives. Ethernet pads short
+    frames, and padding appended to a stream looks like real data.
+    """
+    if not fastparse.supports(linktype):
         raise UnsupportedCapture(
             f'Link type {linktype} is not one this reader understands. The '
             f'flow records for this capture are unaffected; only transcript '
             f'reconstruction needs the link layer stripped.'
         )
-
-    if len(raw) < 14:
-        return None, 0
-    ethertype = struct.unpack('!H', raw[12:14])[0]
-    offset = 14
-    # VLAN tags stack. Each adds four bytes and republishes the ethertype.
-    while ethertype in (ETHERTYPE_VLAN, ETHERTYPE_QINQ):
-        if len(raw) < offset + 4:
-            return None, 0
-        ethertype = struct.unpack('!H', raw[offset + 2:offset + 4])[0]
-        offset += 4
-    return ethertype, offset
-
-
-def _parse_tcp(raw, linktype, index):
-    """
-    One packet as a Record, or None if it is not TCP over IP.
-
-    The subtlety worth naming: payload length comes from the IP header's total
-    length, never from the captured frame. Ethernet pads frames to 60 bytes, so
-    a short TCP segment arrives with trailing zeros that are not payload.
-    Appending them corrupts the stream in a way that looks like real data.
-    """
-    ethertype, offset = _strip_link_layer(raw, linktype)
-
-    if ethertype == ETHERTYPE_IPV4:
-        if len(raw) < offset + 20:
-            return None
-        version_ihl = raw[offset]
-        header_len = (version_ihl & 0x0F) * 4
-        if header_len < 20:
-            return None
-        total_length, = struct.unpack('!H', raw[offset + 2:offset + 4])
-        protocol = raw[offset + 9]
-        if protocol != IPPROTO_TCP:
-            return None
-        src = socket.inet_ntoa(raw[offset + 12:offset + 16])
-        dst = socket.inet_ntoa(raw[offset + 16:offset + 20])
-        ip_payload_len = total_length - header_len
-        tcp_offset = offset + header_len
-
-    elif ethertype == ETHERTYPE_IPV6:
-        if len(raw) < offset + 40:
-            return None
-        payload_length, = struct.unpack('!H', raw[offset + 4:offset + 6])
-        next_header = raw[offset + 6]
-        # Extension headers are not walked. Returning None loses the segment,
-        # which shows up as a gap the reader is told about — better than
-        # guessing an offset and inventing bytes.
-        if next_header != IPPROTO_TCP:
-            return None
-        src = socket.inet_ntop(socket.AF_INET6, raw[offset + 8:offset + 24])
-        dst = socket.inet_ntop(socket.AF_INET6, raw[offset + 24:offset + 40])
-        ip_payload_len = payload_length
-        tcp_offset = offset + 40
-    else:
+    parsed = fastparse.parse(raw, linktype)
+    if parsed is None or parsed[2] != 'TCP':
         return None
-
-    if len(raw) < tcp_offset + 20:
-        return None
-    src_port, dst_port, seq = struct.unpack('!HHI', raw[tcp_offset:tcp_offset + 8])
-    data_offset = (raw[tcp_offset + 12] >> 4) * 4
-    if data_offset < 20:
-        return None
-    flags = raw[tcp_offset + 13]
-
-    payload_len = ip_payload_len - data_offset
-    payload_start = tcp_offset + data_offset
-    if payload_len <= 0:
-        payload = b''
-    else:
-        # Never read past what was captured: a snaplen-truncated packet claims
-        # more payload in its header than the file holds.
-        payload = raw[payload_start:payload_start + payload_len]
-
+    src, dst, _protocol, src_port, dst_port, flags, payload, data_len, seq = parsed
     return Record(index=index, src=src, src_port=src_port, dst=dst,
                   dst_port=dst_port, seq=seq, syn=bool(flags & TCP_SYN),
-                  payload=payload)
+                  payload=payload[:data_len])
 
 
 def conversation_endpoints(flow):
     """
     (client_ip, client_port, server_ip, server_port) for a recorded flow.
 
-    `src_ip` is whichever address appeared first in the capture, which for a
-    flow observed from the server side is the server. Orienting a transcript on
-    it produces one in which the server issues the commands — wrong, and wrong
-    quietly. The aggregator already worked out who opened the connection, so
-    that is used whenever it was confirmed.
+    Orienting a transcript the wrong way round produces one in which the server
+    issues the commands: wrong, and wrong quietly. See Flow.endpoints.
     """
-    if flow.initiator_confirmed and flow.initiator_ip:
-        if (flow.initiator_ip, flow.initiator_port) == (flow.dst_ip, flow.dst_port):
-            return flow.dst_ip, flow.dst_port, flow.src_ip, flow.src_port
-    return flow.src_ip, flow.src_port, flow.dst_ip, flow.dst_port
+    return flow.endpoints()
+
+
+# Stored times are rounded to the microsecond; packet times are doubles.
+CLOCK_ROUNDING = 5e-6
 
 
 def reassemble_flow(pcap_path, flow):
@@ -486,8 +414,6 @@ def reassemble_flow(pcap_path, flow):
     Decryption is transparent; `readable` hands back a plaintext path and
     removes it afterwards.
     """
-    from scapy.utils import RawPcapReader
-
     from evidence.crypto import readable
 
     client_ip, client_port, server_ip, server_port = conversation_endpoints(flow)
@@ -496,19 +422,25 @@ def reassemble_flow(pcap_path, flow):
         (server_ip, server_port, client_ip, client_port),
     }
 
+    # Only packets from this conversation's own time. A client may use the same
+    # port again, and every packet with these four numbers used to be taken, so
+    # two flows both showed the first conversation (audit, bug 25).
+    begins = flow.first_seen.timestamp() - CLOCK_ROUNDING
+    ends = flow.last_seen.timestamp() + CLOCK_ROUNDING
+
     records = []
-    with readable(pcap_path) as plaintext:
-        with RawPcapReader(str(plaintext)) as reader:
-            linktype = reader.linktype
-            for index, (raw, _meta) in enumerate(reader, start=1):
-                if index > MAX_PACKETS_SCANNED:
-                    break
-                record = _parse_tcp(raw, linktype, index)
-                if record is None:
-                    continue
-                if (record.src, record.src_port,
-                        record.dst, record.dst_port) in endpoints:
-                    records.append(record)
+    with readable(pcap_path) as plaintext, CaptureFile(plaintext) as capture:
+        for index, (raw, time, linktype, _wire_length) in enumerate(capture, start=1):
+            if index > MAX_PACKETS_SCANNED:
+                break
+            if not begins <= time <= ends:
+                continue
+            record = _parse_tcp(raw, linktype, index)
+            if record is None:
+                continue
+            if (record.src, record.src_port,
+                    record.dst, record.dst_port) in endpoints:
+                records.append(record)
 
     return reassemble_records(
         records, (client_ip, client_port, server_ip, server_port))

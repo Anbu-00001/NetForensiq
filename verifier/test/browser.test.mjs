@@ -86,6 +86,59 @@ test('the exhibit file is recognised, and a different file is not', opts(), asyn
   await page.close();
 });
 
+// Signed with the public RFC 8032 test key, like everything in fixtures/.
+async function signedFile(name, manifest_json, extra = {}) {
+  const { noble } = load();
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const seed = Uint8Array.from(Buffer.from('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60', 'hex'));
+  const msg = Buffer.concat([Buffer.from('netforensiq.case-package/1\n'), Buffer.from(manifest_json)]);
+  const envelope = { format: 'netforensiq.case-package/1', manifest_json, signature: {
+    algorithm: 'ed25519', public_key: Buffer.from(noble.ed25519.getPublicKey(seed)).toString('base64'),
+    value: Buffer.from(noble.ed25519.sign(msg, seed)).toString('base64') }, ...extra };
+  const file = join(mkdtempSync(join(tmpdir(), 'nfs-')), name);
+  writeFileSync(file, JSON.stringify(envelope));
+  return file;
+}
+
+test('a malformed package never leaves the previous verdict on the page', opts(), async () => {
+  const { page } = await open();
+  await page.fill('#fp', (await import('node:fs')).readFileSync(fp('fingerprint.txt'), 'utf8').trim());
+  await page.setInputFiles('#pkg', fp('good.nfcase.json'));
+  await page.waitForSelector('#result .banner.ok');
+  for (const [name, manifest] of [['null.json', 'null'], ['item.json',
+    '{"schema":"netforensiq.case-manifest/1","exhibits":[null]}']]) {
+    await page.setInputFiles('#pkg', await signedFile(name, manifest));
+    await page.waitForSelector('#result .banner.bad');
+    assert.equal(await text(page, '#pkgtext'), name);
+    assert.match(await text(page, '#result .banner'), /does not verify/);
+    assert.equal(await page.locator('#result .exhibit').count(), 0, 'the earlier package is still shown');
+  }
+  await page.close();
+});
+
+test('a newer format is reported as not checked, not as altered', opts(), async () => {
+  const { page } = await open();
+  await page.setInputFiles('#pkg', await signedFile('v2.json', '{}', { format: 'netforensiq.case-package/2' }));
+  await page.waitForSelector('#result .banner.warn');
+  assert.match(await text(page, '#result .banner'), /older than the package/);
+  assert.doesNotMatch(await text(page, '#result'), /does not verify/);
+  await page.close();
+});
+
+test('an exhibit the laboratory could not check is not called altered', opts(), async () => {
+  const good = JSON.parse((await import('node:fs')).readFileSync(fp('good.nfcase.json'), 'utf8'));
+  const manifest = JSON.parse(good.manifest_json);
+  manifest.exhibits[0].content_check = { intact: null, computed_sha256: null, reason: 'no decryption key is configured' };
+  const { page } = await open();
+  await page.setInputFiles('#pkg', await signedFile('unchecked.json', JSON.stringify(manifest)));
+  await page.waitForSelector('#result .banner.warn');
+  assert.match(await text(page, '#result .banner'), /could not check its own stored copy of EX-PKG-1/);
+  assert.match(await text(page, '#result'), /no decryption key is configured/);
+  assert.doesNotMatch(await text(page, '#result'), /did NOT match/);
+  await page.close();
+});
+
 test('text from a hostile package is shown as text, never as markup', opts(), async () => {
   const { V, noble } = load();
   const seed = Uint8Array.from(Buffer.from('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60', 'hex'));

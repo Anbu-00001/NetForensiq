@@ -47,7 +47,7 @@ class SelectionTests(TestCase):
     @override_settings(ALERT_MIN_SEVERITY='high')
     def test_an_unrecognised_severity_is_delivered_rather_than_dropped(self):
         """Losing a finding because someone added a severity is the wrong failure."""
-        odd = make_detection(self.session, severity='catastrophic')
+        odd = make_detection(self.session, severity='dire')
         selected, _ = alerting.select([odd])
         self.assertEqual(selected, [odd])
 

@@ -71,7 +71,9 @@ class DeliveryResult:
 
     @property
     def ok(self):
-        return self.delivered == self.attempted and not self.error
+        # `>=`: a shortened batch goes with a line saying so, which is delivered
+        # too. Compared for equality, a batch that arrived whole read as failed.
+        return self.delivered >= self.attempted and not self.error
 
     def as_dict(self):
         return {
@@ -209,15 +211,23 @@ def _send_webhook(sink, records, suppressed):
 
 # ── entry point ────────────────────────────────────────────────────────────
 
-def dispatch(detections, session=None, observer=None):
+def destination_of(sink):
+    """How a sink is named in a delivery record."""
+    if sink['transport'] == 'webhook':
+        return sink['url']
+    return f"{sink['host']}:{sink['port']}/{sink['protocol']}"
+
+
+def dispatch(detections, session=None, observer=None, only=None):
     """
-    Send eligible findings to every configured sink.
+    Send eligible findings to every configured sink, or to `only` that one.
 
     Returns a list of DeliveryResult, one per sink, empty when none are
     configured. Never raises: analysis must complete whether or not the SIEM
     is reachable.
     """
-    sinks = configured_sinks()
+    sinks = [sink for sink in configured_sinks()
+             if only is None or destination_of(sink) == only]
     if not sinks:
         return []
 
@@ -230,24 +240,23 @@ def dispatch(detections, session=None, observer=None):
 
     results = []
     for sink in sinks:
+        destination = destination_of(sink)
         try:
             if sink['transport'] == 'syslog':
                 lines = [siem.to_syslog(d, observer, beaconing) for d in selected]
                 if suppressed:
                     lines.append(_suppression_notice(suppressed, observer))
-                delivered = _send_syslog(sink, lines)
-                destination = f"{sink['host']}:{sink['port']}/{sink['protocol']}"
+                # Findings, not lines: the notice is not one of them.
+                delivered = min(_send_syslog(sink, lines), len(selected))
             else:
                 records = [siem.to_ecs(d, observer, beaconing) for d in selected]
                 delivered = _send_webhook(sink, records, suppressed)
-                destination = sink['url']
             results.append(DeliveryResult(
                 sink['transport'], destination, len(selected), delivered))
         except Exception as exc:
             # Deliberately broad. A socket error, a DNS failure, a TLS refusal
             # and a malformed URL are all the same thing from here: the alert
             # did not arrive, and analysis carries on regardless.
-            destination = sink.get('url') or f"{sink.get('host')}:{sink.get('port')}"
             results.append(DeliveryResult(
                 sink['transport'], destination, len(selected), 0,
                 error=f'{type(exc).__name__}: {exc}'))

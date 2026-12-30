@@ -43,7 +43,7 @@ from pathlib import Path
 
 from django.conf import settings
 
-from evidence import crypto
+from evidence import access, crypto
 
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 TESTED_MAJOR = 4
@@ -203,38 +203,39 @@ def store_report(data, report_sha256):
     plain.write_bytes(data)
     try:
         if key is not None:
-            crypto.encrypt_file(plain, destination, key)
-        else:
-            os.replace(plain, destination)
+            crypto.encrypt_in_place(plain, key)
+        os.replace(plain, destination)
     finally:
         if plain.exists():
             plain.unlink()
     return str(destination), key is not None
 
 
-def find_examination(subject_sha256):
+def find_examination(subject_sha256, user=None):
     """The most recent recorded examination of the package with this hash, or None."""
     from .models import ApkExamination
 
-    return (ApkExamination.objects.filter(analysed_sha256=subject_sha256)
+    exams = ApkExamination.objects if user is None else access.examinations(user, ApkExamination.objects)
+    return (exams.filter(analysed_sha256=subject_sha256)
             .select_related('evidence').order_by('-examined_at').first())
 
 
-def find_exhibit(subject_sha256):
+def find_exhibit(subject_sha256, user=None):
     """
     The sealed exhibit this report describes, or None, with how it was matched.
 
     Two routes, both by hash and neither by trust: an exhibit whose recorded
     examination read a package with this hash (which covers a sample that arrived
     inside a ZIP), or an exhibit whose own sealed hash is it (an APK sealed before
-    examinations were recorded).
+    examinations were recorded). With `user`, only among what that account may see.
     """
     from evidence.models import EvidenceRecord
 
-    exam = find_examination(subject_sha256)
+    exam = find_examination(subject_sha256, user)
     if exam:
         return exam.evidence, 'examined', exam
-    exhibit = EvidenceRecord.objects.filter(sha256_hash=subject_sha256).first()
+    exhibits = EvidenceRecord.objects if user is None else access.exhibits(user, EvidenceRecord.objects)
+    exhibit = exhibits.filter(sha256_hash=subject_sha256).order_by('id').first()
     if exhibit:
         return exhibit, 'sealed', None
     return None, 'none', None

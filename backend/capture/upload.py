@@ -21,9 +21,7 @@ something — so it is deliberately not a drag-and-drop that succeeds silently.
 """
 
 import os
-import tempfile
 
-from django.db import transaction
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
@@ -33,10 +31,12 @@ from rest_framework.views import APIView
 from accounts.models import AuditLog
 from accounts.permissions import IsInvestigatorOrReadOnly
 from accounts.utils import get_client_ip, log_action
-from evidence.models import EvidenceRecord
+from evidence import access, scratch
+from netforensiq_backend.request_data import text
 
-from . import importer
-from .service import create_import_session
+from . import importer, intake
+from .detection import validate_home_net
+from .service import NAME_LENGTH, create_import_session
 
 # libpcap and pcapng file signatures.
 #
@@ -74,9 +74,10 @@ class CaptureUploadView(APIView):
 
     Multipart fields:
         file           the .pcap or .pcapng                          (required)
-        provenance     seized | reference | synthetic                (required)
+        provenance     seized | produced | reference | synthetic     (required)
         case_reference, fir_number, police_station, seized_from      (optional)
         exhibit_number, name, home_net                               (optional)
+        scene_digest   a hash of the file noted when it was seized    (optional)
     """
 
     permission_classes = [IsInvestigatorOrReadOnly]
@@ -99,21 +100,15 @@ class CaptureUploadView(APIView):
         if upload.size == 0:
             return self._refuse('That file is empty.')
 
-        # Provenance is required, not defaulted.
-        #
-        # A default here would mean the system deciding, on an officer's behalf,
-        # what a file is — and the only safe default is the one that makes the
-        # feature useless. Making it a required choice is the whole point: the
-        # officer states what they are handing over, and that statement is what
-        # gets recorded.
-        provenance = (request.data.get('provenance') or '').strip()
-        valid = {c for c, _ in EvidenceRecord.Provenance.choices}
-        valid.discard(EvidenceRecord.Provenance.UNATTESTED)
-        if provenance not in valid:
-            return self._refuse(
-                'Declare where this capture came from: '
-                + ', '.join(sorted(valid)) + '.'
-            )
+        # Everything typed is checked before anything is sealed. A value refused
+        # afterwards would leave an exhibit behind a page that says it failed.
+        provenance = intake.provenance(request.data, 'capture')
+        declared = intake.declared(request.data)
+        name = text(request.data, 'name', limit=NAME_LENGTH)
+        try:
+            home_net = validate_home_net(text(request.data, 'home_net', limit=400))
+        except ValueError as exc:
+            return self._refuse(str(exc))
 
         head = upload.read(4)
         upload.seek(0)
@@ -127,25 +122,24 @@ class CaptureUploadView(APIView):
         # Written to a temporary file rather than kept in memory, because
         # ingest_evidence hashes and copies from a path, and because the sealed
         # copy must be made from bytes that are already at rest.
-        tmp_dir = tempfile.mkdtemp(prefix='netforensiq-upload-')
-        tmp_path = os.path.join(tmp_dir, os.path.basename(upload.name) or 'upload.pcap')
+        tmp_dir = scratch.new_folder('upload')
+        # A name of our own: the officer's can be longer than a file system allows.
+        tmp_path = os.path.join(tmp_dir, 'upload.pcap')
         try:
             with open(tmp_path, 'wb') as handle:
                 for chunk in upload.chunks(CHUNK_BYTES):
                     handle.write(chunk)
 
-            return self._ingest(request, tmp_path, upload.name, provenance)
+            return self._ingest(request, tmp_path, upload.name, provenance,
+                                declared, name, home_net)
         finally:
             # The temporary copy is removed whatever happened. The evidence
             # store holds the copy that matters; leaving a second one in /tmp
             # is an unsealed duplicate of an exhibit.
-            try:
-                os.remove(tmp_path)
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+            scratch.discard(tmp_dir)
 
-    def _ingest(self, request, tmp_path, original_name, provenance):
+    def _ingest(self, request, tmp_path, original_name, provenance, declared, name,
+                home_net):
         """
         Seal the file, then hand the reading of it to a separate process.
 
@@ -158,33 +152,18 @@ class CaptureUploadView(APIView):
         """
         from evidence.service import ingest_evidence
 
-        data = request.data
+        # Two steps, each committed by itself. They used to share one
+        # transaction: if the second failed, the exhibit's row was undone and its
+        # file stayed in the store, belonging to nothing.
         try:
-            with transaction.atomic():
-                record = ingest_evidence(
-                    tmp_path,
-                    original_filename=original_name,
-                    exhibit_number=(data.get('exhibit_number') or '').strip() or None,
-                    collected_by=request.user,
-                    case_reference=(data.get('case_reference') or '').strip(),
-                    fir_number=(data.get('fir_number') or '').strip(),
-                    police_station=(data.get('police_station') or '').strip(),
-                    seized_from=(data.get('seized_from') or '').strip(),
-                    acquisition_notes=(data.get('acquisition_notes') or '').strip(),
-                    provenance=provenance,
-                    actor_ip=get_client_ip(request),
-                )
-
-                # The session names the sealed copy, never the upload: it is
-                # the artefact the recorded hash describes and the one a court
-                # is shown.
-                session = create_import_session(
-                    record.stored_path,
-                    name=(data.get('name') or '').strip() or None,
-                    home_net=(data.get('home_net') or '').strip(),
-                    user=request.user,
-                    evidence=record,
-                )
+            record = ingest_evidence(
+                tmp_path,
+                original_filename=original_name,
+                collected_by=request.user,
+                provenance=provenance,
+                actor_ip=get_client_ip(request),
+                **declared,
+            )
         except ValueError as exc:
             return self._refuse(str(exc))
         except Exception as exc:
@@ -196,9 +175,24 @@ class CaptureUploadView(APIView):
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
-        # Started after the transaction commits, never inside it: the child is
-        # a different connection, and a session row that has not been
-        # committed does not exist as far as it is concerned.
+        try:
+            # The session names the sealed copy, never the upload: it is the
+            # artefact the recorded hash describes and the one a court is shown.
+            session = create_import_session(
+                record.stored_path, name=name or None, home_net=home_net,
+                user=request.user, evidence=record,
+            )
+        except Exception as exc:
+            return self._refuse(
+                f'The file is sealed as exhibit {record.exhibit_number}, but its '
+                f'analysis could not be started: {exc}. Do not upload it again; '
+                f'import the exhibit from the command line.',
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                exhibit_number=record.exhibit_number,
+            )
+
+        # Never inside a transaction: the child is a different connection, and a
+        # session row that has not been committed does not exist to it.
         try:
             importer.start(session)
         except OSError as exc:
@@ -208,7 +202,12 @@ class CaptureUploadView(APIView):
                 f'import process could not be started ({exc}). Import it from the '
                 f'command line with "manage.py run_import --session {session.id}".',
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
+                exhibit_number=record.exhibit_number, session_id=session.id,
             )
+        except Exception:
+            # Only where the import runs inside this request (importer.start):
+            # the session records what went wrong, and the page shows it.
+            session.refresh_from_db()
 
         log_action(
             request, AuditLog.Action.VIEW_EVIDENCE, user=request.user,
@@ -229,6 +228,8 @@ class CaptureUploadView(APIView):
             'provenance_label': record.get_provenance_display(),
             'is_demonstration_only': record.is_demonstration_only,
             'custody_events': record.custody_events.count(),
+            'same_file_as': access.same_file(request.user, intake.sealed_twice(record)),
+            'scene_digest_matched': bool(record.scene_digest),
             # The analysis has not run yet. Counts arrive from the progress
             # endpoint; they are deliberately absent here rather than zero,
             # because a zero would read as "this capture contained nothing".
@@ -237,5 +238,6 @@ class CaptureUploadView(APIView):
         }, status=status.HTTP_202_ACCEPTED)
 
     @staticmethod
-    def _refuse(detail, code=status.HTTP_400_BAD_REQUEST):
-        return Response({'detail': detail}, status=code)
+    def _refuse(detail, code=status.HTTP_400_BAD_REQUEST, **sealed):
+        """`sealed` names the exhibit when the file did get into evidence."""
+        return Response({'detail': detail, **sealed}, status=code)

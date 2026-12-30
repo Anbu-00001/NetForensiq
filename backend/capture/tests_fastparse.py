@@ -252,7 +252,7 @@ class LinkTypeSupportTests(SimpleTestCase):
 
         parsed = fastparse.parse(frame)
         self.assertIsNotNone(parsed, 'a malformed header must not lose the packet')
-        src, dst, protocol, sport, dport, _flags, payload, data_len = parsed
+        src, dst, protocol, sport, dport, _flags, payload, data_len, _seq = parsed
         self.assertEqual((src, dst, protocol), ('192.168.2.22', '192.168.88.15', 'TCP'))
         self.assertEqual((sport, dport), (8083, 2632))
         # Exactly what bytes(pkt[TCP].payload) yields for this frame.

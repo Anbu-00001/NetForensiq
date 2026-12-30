@@ -36,6 +36,8 @@ from pathlib import Path
 
 from django.db.models import Count
 
+from . import access
+
 # ─────────────────────────────────────────────────────────────────────────────
 # BNSS 2023 s.193(3)(ii). Verified against two independent reproductions of the
 # bare act (see research/140 §1b), which agree on the text:
@@ -58,7 +60,12 @@ DISK_WARN_PCT = 15
 DISK_CRITICAL_PCT = 5
 
 
-def triage_backlog():
+def _seen(user, narrow, queryset):
+    """What this account may see; everything when no account is given."""
+    return queryset if user is None else narrow(user, queryset)
+
+
+def triage_backlog(user=None):
     """
     Findings nobody has looked at yet, split by how bad they are.
 
@@ -69,7 +76,8 @@ def triage_backlog():
     """
     from capture.models import Detection
 
-    rows = (Detection.objects.filter(triage_status=Detection.Triage.NEW)
+    rows = (_seen(user, access.of_session, Detection.objects)
+            .filter(triage_status=Detection.Triage.NEW)
             .values('severity').annotate(n=Count('id')))
     by_severity = {row['severity']: row['n'] for row in rows}
     total = sum(by_severity.values())
@@ -92,7 +100,7 @@ def triage_backlog():
     }
 
 
-def certificate_state():
+def certificate_state(user=None):
     """
     How many s.63 certificates are actually usable, and how many are stranded.
 
@@ -110,8 +118,8 @@ def certificate_state():
     """
     from .models import Section63Certificate
 
-    certificates = list(
-        Section63Certificate.objects.only('part_a_signed_at', 'part_b_signed_at'))
+    certificates = list(_seen(user, access.certificates, Section63Certificate.objects)
+                        .only('part_a_signed_at', 'part_b_signed_at'))
 
     complete = sum(1 for c in certificates if c.part_a_signed_at and c.part_b_signed_at)
     awaiting_b = sum(1 for c in certificates
@@ -262,7 +270,7 @@ def store_headroom():
     }
 
 
-def capture_heartbeat():
+def capture_heartbeat(user=None):
     """
     Whether anything is being recorded right now, and when that was last true.
 
@@ -276,14 +284,21 @@ def capture_heartbeat():
     the figure rather than assuming it is current.
     """
     from django.utils import timezone
-    from capture.models import CaptureSession
+    from capture.models import CaptureSession, LiveMonitorState
 
-    running = list(CaptureSession.objects
-                   .filter(state=CaptureSession.State.RUNNING)
-                   .order_by('-started_at')[:1])
+    # Live only. A file being read is "running" too, and the strip said
+    # "Recording" about it (audit of 28 Dec 2026, bug 35). A watch whose process
+    # died keeps its state until somebody starts another; the monitor's heartbeat
+    # tells those apart.
+    live = CaptureSession.objects.filter(source_type=CaptureSession.Source.LIVE)
+    watch = LiveMonitorState.objects.filter(pk=1).first()
+    gone = (watch.session_id if watch and (watch.is_stale or not watch.running)
+            else None)
+    running = list(live.filter(state=CaptureSession.State.RUNNING)
+                   .exclude(pk=gone).order_by('-started_at')[:1])
 
     if not running:
-        last = CaptureSession.objects.order_by('-started_at').first()
+        last = _seen(user, access.sessions, live).order_by('-started_at').first()
         return {
             'running': False,
             'last_session': ({
@@ -312,7 +327,7 @@ def capture_heartbeat():
     }
 
 
-def custody_reconciliation():
+def custody_reconciliation(user=None):
     """
     Exhibits whose sealed case reference disagrees with the case they are
     filed under.
@@ -326,10 +341,11 @@ def custody_reconciliation():
     A disagreement nobody sees is a disagreement that surfaces for the first
     time under cross-examination. So it is counted here.
     """
+    from . import log_guard
     from .models import EvidenceRecord
 
     stale = 0
-    for record in (EvidenceRecord.objects
+    for record in (_seen(user, access.exhibits, EvidenceRecord.objects)
                    .exclude(case__isnull=True)
                    .exclude(case_reference='')
                    .select_related('case')
@@ -341,7 +357,12 @@ def custody_reconciliation():
         if sealed and sealed not in known:
             stale += 1
 
-    return {'mismatched_exhibits': stale}
+    return {
+        'mismatched_exhibits': stale,
+        # The triggers that refuse changes to custody entries. They can be
+        # dropped by whoever may change the schema, and nothing else would say so.
+        'log_guard': log_guard.in_place(),
+    }
 
 
 def intel_feeds():
@@ -368,7 +389,7 @@ def intel_feeds():
 
     from capture.models import IOCFeed
 
-    feeds = list(IOCFeed.objects.all()[:5])
+    feeds = list(IOCFeed.objects.filter(retired_at__isnull=True)[:5])
     if not feeds:
         return {
             'loaded': 0,

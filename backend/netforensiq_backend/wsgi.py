@@ -16,3 +16,8 @@ from django.core.wsgi import get_wsgi_application
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'netforensiq_backend.settings')
 
 application = get_wsgi_application()
+
+# After Django is set up: delete working copies left by a server that was killed.
+from evidence import scratch  # noqa: E402
+
+scratch.sweep()

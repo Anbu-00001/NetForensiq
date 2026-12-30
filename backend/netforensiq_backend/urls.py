@@ -13,7 +13,7 @@ from django.urls import include, path, re_path
 from rest_framework.routers import DefaultRouter
 
 from capture.upload import CaptureUploadView
-from capture.apk_views import APKExaminationView, SecondOpinionView
+from capture.apk_views import APKExaminationView, ExaminationsView, SecondOpinionView
 from capture.views import (
     CaptureSessionViewSet, DNSRecordViewSet, DetectionViewSet, FlowViewSet,
     engine_info, engine_limits,
@@ -46,6 +46,8 @@ urlpatterns = [
     # USB stick does not need a shell prompt.
     path('api/capture/upload/', CaptureUploadView.as_view(), name='capture-upload'),
     path('api/samples/examine/', APKExaminationView.as_view(), name='sample-examine'),
+    path('api/samples/examinations/', ExaminationsView.as_view(), name='sample-examinations'),
+    path('api/samples/examinations/<int:pk>/', ExaminationsView.as_view(), name='sample-examination'),
     path('api/samples/second-opinion/', SecondOpinionView.as_view(), name='sample-second-opinion'),
 
     path('api/verify/<str:exhibit_number>/', PublicVerifyView.as_view(),

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 from django.conf import settings
 
@@ -27,7 +28,8 @@ class CaptureSession(models.Model):
     name = models.CharField(max_length=150)
     source_type = models.CharField(max_length=10, choices=Source.choices)
     interface = models.CharField(max_length=200, blank=True)
-    pcap_filename = models.CharField(max_length=255, blank=True)
+    # As long as EvidenceRecord.stored_path, which is what goes in it.
+    pcap_filename = models.CharField(max_length=500, blank=True)
     bpf_filter = models.CharField(max_length=255, blank=True)
 
     # The address space being monitored in THIS capture, in the sense Snort
@@ -79,6 +81,11 @@ class CaptureSession(models.Model):
         on_delete=models.SET_NULL, related_name='capture_sessions',
     )
     error_message = models.TextField(blank=True)
+
+    # What of the file was not read: a list of {'code', 'count', 'text'}, empty
+    # when everything was. Null for captures imported before 29 Dec 2026, which
+    # is a different answer from "nothing was missed". See capture/outcome.py.
+    unread = models.JSONField(null=True, blank=True, default=None)
 
     # How far an import has got, written by the process doing the work.
     #
@@ -164,7 +171,12 @@ class Flow(models.Model):
     payload_entropy = models.FloatField(default=0.0)
     # Number of samples behind payload_entropy — see MAX_ENTROPY_SAMPLES.
     entropy_sample_count = models.IntegerField(default=0)
+    # Both directions merged. Whether a handshake completed cannot be read off
+    # it, because a refusal carries an ACK too; initiator_acked says that.
     tcp_flags_seen = models.CharField(max_length=40, blank=True)
+    # Whether the opener sent an ACK of its own. Null for flows that are not
+    # TCP and for captures imported before 29 Dec 2026.
+    initiator_acked = models.BooleanField(null=True, blank=True)
 
     # Application-layer metadata
     app_protocol = models.CharField(max_length=20, blank=True)
@@ -214,8 +226,43 @@ class Flow(models.Model):
             models.Index(fields=['risk_score']),
         ]
 
+    def endpoints(self):
+        """
+        (client_ip, client_port, server_ip, server_port): who opened it, to whom.
+
+        src and dst are only the sorted endpoints. Reading dst as "the server"
+        named the wrong end and the wrong port whenever the server's address
+        sorts first as text, which for a client in 192.168.x.x is about half of
+        all public addresses (audit of 28 Dec 2026, bug 13). Everything that
+        needs a direction asks here.
+
+        The opener is known from its SYN, or else assumed to be whoever sent the
+        first packet captured; `initiator_confirmed` says which.
+        """
+        if (self.initiator_ip
+                and (self.initiator_ip, self.initiator_port) == (self.dst_ip, self.dst_port)):
+            return self.dst_ip, self.dst_port, self.src_ip, self.src_port
+        return self.src_ip, self.src_port, self.dst_ip, self.dst_port
+
+    @property
+    def client_ip(self):
+        return self.endpoints()[0]
+
+    @property
+    def server_ip(self):
+        return self.endpoints()[2]
+
+    @property
+    def service_port(self):
+        """
+        The port that was contacted. For ICMP, type*256 + code of the first
+        message, which the aggregator keeps in the port of whoever received it.
+        """
+        return self.endpoints()[3]
+
     def __str__(self):
-        return f"{self.src_ip}:{self.src_port} → {self.dst_ip}:{self.dst_port} [{self.protocol}]"
+        client, client_port, server, server_port = self.endpoints()
+        return f"{client}:{client_port} → {server}:{server_port} [{self.protocol}]"
 
 
 class DNSRecord(models.Model):
@@ -250,6 +297,19 @@ class DNSRecord(models.Model):
         return f"{self.src_ip} → {self.query_name}"
 
 
+class DetectionQuerySet(models.QuerySet):
+    def standing(self):
+        """
+        Findings that an officer has not dismissed.
+
+        One rule everywhere (audit of 28 Dec 2026, bug 52): whatever describes a
+        machine or a capture, or leaves the building, counts these. A dismissed
+        finding stays in the database, on the findings page and in its own list
+        at the end of the report, with who dismissed it and why.
+        """
+        return self.exclude(triage_status=Detection.Triage.DISMISSED)
+
+
 class Detection(models.Model):
     """
     A single finding against a flow or host, produced by a named rule.
@@ -260,6 +320,8 @@ class Detection(models.Model):
     instead of appealing to a model's judgement — which is the reason
     detection is rules-first here.
     """
+
+    objects = DetectionQuerySet.as_manager()
 
     class Severity(models.TextChoices):
         LOW = 'low', 'Low'
@@ -334,7 +396,9 @@ class Detection(models.Model):
         # list would put medium- and low-severity rows *above* critical ones
         # under severity-coloured chips implying rank. severity_rank is the
         # explicit ordering key; see severity_rank_for().
-        ordering = ['-severity_rank', '-confidence']
+        # `-id` makes it total: without it, rows that tie could appear on two
+        # pages of a list or on none (audit of 28 Dec 2026, bug 62).
+        ordering = ['-severity_rank', '-confidence', '-id']
 
         # These were written inside save() rather than here, so none of them
         # existed. Every one backs a query the API actually issues: the
@@ -428,6 +492,16 @@ class IOCFeed(models.Model):
     notes = models.TextField(blank=True)
 
     entry_count = models.IntegerField(default=0)
+    # Lines that hold data and could not be read as an entry, so that a feed
+    # whose format changed upstream is noticed.
+    rows_skipped = models.IntegerField(default=0)
+    # Entries that are a full web address. A capture seldom shows one, so these
+    # are compared with what an app package contains and not with traffic.
+    url_count = models.IntegerField(default=0)
+    # Set when a newer version of the same feed is imported. What a publisher
+    # has taken off its list must stop producing findings; what was found while
+    # it was listed keeps its own copy of the line.
+    retired_at = models.DateTimeField(null=True, blank=True)
     imported_at = models.DateTimeField(auto_now_add=True)
     imported_by = models.ForeignKey(
         'accounts.User', null=True, blank=True,
@@ -474,6 +548,9 @@ class IOCIndicator(models.Model):
     context = models.CharField(max_length=300, blank=True)
     # The date the feed itself attributes to the entry, where it carries one.
     listed_on = models.DateTimeField(null=True, blank=True)
+    # The host of a listed web address. The publisher listed one address on it,
+    # not the site, so this matches that exact name and nothing under it.
+    from_url = models.BooleanField(default=False)
     source_line = models.TextField(blank=True)
 
     class Meta:
@@ -531,10 +608,11 @@ class LiveMonitorState(models.Model):
     running = models.BooleanField(default=False)
     stop_requested = models.BooleanField(default=False)
 
-    interface = models.CharField(max_length=64, blank=True)
+    # As long as the same fields on CaptureSession.
+    interface = models.CharField(max_length=200, blank=True)
     window_seconds = models.PositiveIntegerField(default=30)
-    home_net = models.CharField(max_length=200, blank=True)
-    bpf_filter = models.CharField(max_length=200, blank=True)
+    home_net = models.CharField(max_length=400, blank=True)
+    bpf_filter = models.CharField(max_length=255, blank=True)
 
     session = models.ForeignKey(
         CaptureSession, null=True, blank=True,
@@ -643,8 +721,8 @@ class ApkExamination(models.Model):
     The result used to exist only in the HTTP response and as one line of the audit
     log. A tier that nobody can look up later cannot be compared with anything,
     cannot be shown beside a second opinion, and cannot be checked against what the
-    engine would say now. This keeps the conclusion — not the full report — with the
-    exhibit it belongs to, and the identity of the exact bytes examined.
+    engine would say now. This keeps the conclusion and, since 29 Dec 2026, the whole
+    report with the exhibit it belongs to, and the identity of the exact bytes examined.
 
     `analysed_sha256` is the hash of the package the engine actually read. When a
     sample arrives inside a ZIP the exhibit's own hash is the ZIP's, and every other
@@ -670,6 +748,11 @@ class ApkExamination(models.Model):
         on_delete=models.SET_NULL, related_name='apk_examinations',
     )
     examined_at = models.DateTimeField(auto_now_add=True)
+    # What the examiner's screen showed. Without it the behaviours, their call
+    # paths and the addresses were gone as soon as the page was closed, and an
+    # investigator, who may read the result but not submit a sample, never saw
+    # them (audit of 28 Dec 2026, bug 64). Null for examinations before that.
+    report = models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
 
     class Meta:
         ordering = ['-examined_at']

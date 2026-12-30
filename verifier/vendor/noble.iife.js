@@ -25,7 +25,8 @@ var NobleNF = (() => {
     ed25519: () => ed25519,
     md5: () => md5,
     sha1: () => sha1,
-    sha256: () => sha256
+    sha256: () => sha256,
+    sha512: () => sha512
   });
 
   // node_modules/@noble/hashes/_u64.js

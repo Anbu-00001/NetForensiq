@@ -34,6 +34,7 @@ something can ask for the record, which is the correct direction of travel.
 
 import json
 import socket
+import unicodedata
 from datetime import timezone as dt_timezone
 
 # CEF is a fixed-arity pipe-delimited header. The version is the literal 0 in
@@ -93,6 +94,19 @@ def _ecs_event_types(detection):
     return ECS_EVENT_TYPES.get(detection.rule_id, ['info'])
 
 
+def _one_line(value):
+    """
+    The value with every control character and line separator made a space.
+
+    A name in a packet can hold any byte. A newline in one used to end the
+    record, so whoever sent the lookup could write a line of their own into the
+    SIEM (audit of 28 Dec 2026, bug 50). U+2028 and U+2029 are here because some
+    readers split on them too.
+    """
+    return ''.join(' ' if unicodedata.category(c) in ('Cc', 'Zl', 'Zp') else c
+                   for c in str(value))
+
+
 def _escape_cef_header(value):
     """
     Escape a CEF *header* field.
@@ -101,15 +115,12 @@ def _escape_cef_header(value):
     a severity as a signature id without complaining — a silent corruption
     rather than a parse error, which is the worse of the two.
     """
-    return str(value).replace('\\', '\\\\').replace('|', '\\|')
+    return _one_line(value).replace('\\', '\\\\').replace('|', '\\|')
 
 
 def _escape_cef_extension(value):
     """In extensions the equals sign delimits too, and a newline ends the record."""
-    return (
-        str(value).replace('\\', '\\\\').replace('=', '\\=')
-        .replace('\n', ' ').replace('\r', ' ')
-    )
+    return _one_line(value).replace('\\', '\\\\').replace('=', '\\=')
 
 
 def _endpoints(detection):
@@ -117,13 +128,12 @@ def _endpoints(detection):
     flow = detection.flow
     if not flow:
         return {}
-    initiator = flow.initiator_ip or flow.src_ip
-    peer = flow.dst_ip if initiator == flow.src_ip else flow.src_ip
+    initiator, initiator_port, peer, peer_port = flow.endpoints()
     return {
         'source_ip': initiator,
         'destination_ip': peer,
-        'source_port': flow.initiator_port or flow.src_port,
-        'destination_port': flow.dst_port,
+        'source_port': initiator_port,
+        'destination_port': peer_port,
         'transport': (flow.protocol or '').lower(),
         'protocol': (flow.app_protocol or '').lower(),
         'bytes': (flow.bytes_sent or 0) + (flow.bytes_received or 0),
@@ -387,4 +397,5 @@ def export(detections, fmt='ecs', observer=None, beaconing_hosts=None):
     hosts = frozenset(beaconing_hosts or ())
 
     for detection in detections:
+        # Dismissed findings are not exported; the caller passes standing ones.
         yield render(detection, observer, hosts) + '\n'

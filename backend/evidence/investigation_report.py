@@ -33,6 +33,8 @@ clock makes timestamps machine-relative.
 from collections import defaultdict
 
 from django.utils import timezone
+
+from capture.outcome import coverage_statement, unfinished
 from xml.sax.saxutils import escape as xml_escape
 
 from reportlab.lib import colors
@@ -40,7 +42,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
+    KeepTogether, PageBreak, SimpleDocTemplate, Spacer, Table,
     TableStyle,
 )
 
@@ -48,6 +50,8 @@ from capture import limits
 
 from . import timesource
 from .certificate_pdf import ist, _styles
+from .pdf_text import Paragraph
+from .service import clock_notes, end_of_log, recorded_analysis
 
 # Severity order for presentation — worst first, because a report read under
 # time pressure is read from the top.
@@ -168,6 +172,14 @@ def _cover(session, evidence, styles):
         ))
         flow.append(Spacer(1, 6))
 
+    incomplete = unfinished(session)
+    if incomplete:
+        flow.append(_para(_e(incomplete), ParagraphStyle(
+            'unfinished', parent=styles['note'],
+            textColor=colors.HexColor('#B3261E'), borderWidth=1, borderPadding=5,
+            borderColor=colors.HexColor('#B3261E'))))
+        flow.append(Spacer(1, 6))
+
     rows = [
         ('Report generated', f'{ist(timezone.now()):%d/%m/%Y %H:%M:%S} IST'),
         ('Capture session', f'#{session.id} — {session.name}'),
@@ -178,7 +190,21 @@ def _cover(session, evidence, styles):
             ('Exhibit number', evidence.exhibit_number),
             ('SHA-256', evidence.sha256_hash),
             ('Origin', evidence.get_provenance_display()),
+            ('Custody log ends at', end_of_log(evidence)),
         ]
+        entry, same = recorded_analysis(session)
+        if entry is None:
+            rows.append(('Analysis on record', 'None. The custody log does not say when or by '
+                         'which version this capture was analysed; until 29 Dec 2026 it was '
+                         'not entered.'))
+        else:
+            rows.append(('Analysis on record',
+                         f'Custody entry #{entry.sequence}, {ist(entry.timestamp):%d/%m/%Y %H:%M:%S} IST. {entry.detail}.'))
+            if not same:
+                rows.append(('WARNING', 'The findings in this report are NOT the ones that entry '
+                             'recorded. They were changed outside the application, or the '
+                             'analysis was interrupted. Run the analysis again.'))
+        rows += [('Times that cannot all be right', note) for note in clock_notes(evidence)]
         if evidence.fir_number:
             rows.append(('FIR number', evidence.fir_number))
         if evidence.police_station:
@@ -195,6 +221,7 @@ def _cover(session, evidence, styles):
     rows += [
         ('Packets examined', f'{session.packet_count:,}'),
         ('Conversations', f'{session.flows.count():,}'),
+        ('Coverage', coverage_statement(session)),
     ]
 
     flow.append(_kv_table(rows, styles))
@@ -203,17 +230,30 @@ def _cover(session, evidence, styles):
 
 def _what_was_found(session, styles):
     counts = defaultdict(int)
-    for severity in session.detections.values_list('severity', flat=True):
+    for severity in session.detections.standing().values_list('severity', flat=True):
         counts[severity] += 1
     total = sum(counts.values())
+    dismissed = session.detections.filter(triage_status='dismissed').count()
+    set_aside = (
+        f' {dismissed} further finding{"s were" if dismissed != 1 else " was"} reviewed '
+        f'and dismissed; section 2 lists {"them" if dismissed != 1 else "it"} separately.'
+        if dismissed else '')
 
     flow = [
         _para('1. SUMMARY OF FINDINGS', styles['annex']),
     ]
 
+    if not total and unfinished(session):
+        flow.append(_para(
+            'No findings are reported, because the examination did not finish. This '
+            'says nothing about what the capture contains.', styles['body']))
+        return flow
+
     if not total:
         flow.append(_para(
-            'The detection rules produced no findings for this capture. That '
+            ('Every finding for this capture was reviewed and dismissed.' + set_aside
+             if dismissed else
+             'The detection rules produced no findings for this capture.') + ' That '
             'is not the same as the traffic being clean: it means nothing in '
             f'it matched the behaviours these {limits.counts()["rules"]} detection '
             'signals describe. ' + limits.network_nothing_found(),
@@ -256,15 +296,39 @@ def _what_was_found(session, styles):
 
     # The machines, ranked. This is the question an officer is actually asking.
     implicated = (
-        session.detections.filter(subject_ip__isnull=False)
+        session.detections.standing().filter(subject_ip__isnull=False)
         .values('subject_ip').distinct().count()
     )
     flow.append(_para(
         f'{total} findings were recorded across {implicated} machines. '
-        f'Section 2 lists them by machine, worst first.',
+        f'Section 2 lists them by machine, worst first.' + set_aside,
         styles['body'],
     ))
     return flow
+
+
+def _dismissed(session, styles):
+    """
+    What an officer set aside, who did, and why.
+
+    Listed, because a report that left them out without a word would hide a
+    decision the defence is entitled to question.
+    """
+    rows = list(session.detections.filter(triage_status='dismissed')
+                .select_related('reviewed_by').order_by('-severity_rank', 'id'))
+    if not rows:
+        return []
+    block = [_para('<b>Reviewed and dismissed</b>', styles['part']),
+             _para('These findings were recorded by the rules and set aside by the officer '
+                   'named. They are not counted in section 1.', styles['note'])]
+    for finding in rows:
+        who = finding.reviewed_by.username if finding.reviewed_by else 'an account since removed'
+        when = f' on {ist(finding.reviewed_at):%d/%m/%Y}' if finding.reviewed_at else ''
+        why = finding.review_note.strip() or 'no reason was written down'
+        block.append(_para(
+            f'{_e(finding.rule_id)} — {_e(finding.title)}. Dismissed by {_e(who)}{when}: '
+            f'{_e(why)}', styles['note']))
+    return block
 
 
 def _by_host(session, styles):
@@ -278,12 +342,12 @@ def _by_host(session, styles):
     flow = [_para('2. FINDINGS BY MACHINE', styles['annex'])]
 
     hosts = defaultdict(list)
-    for finding in session.detections.select_related('flow').order_by('-severity_rank'):
+    for finding in session.detections.standing().select_related(
+            'flow').order_by('-severity_rank', 'id'):
         hosts[finding.subject_ip or '(no single machine)'].append(finding)
 
     if not hosts:
         flow.append(_para('No findings to report.', styles['body']))
-        return flow
 
     ranked = sorted(
         hosts.items(),
@@ -354,6 +418,7 @@ def _by_host(session, styles):
         block.append(Spacer(1, 6))
         flow.append(KeepTogether(block))
 
+    flow += _dismissed(session, styles)
     return flow
 
 

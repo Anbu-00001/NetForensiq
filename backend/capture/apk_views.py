@@ -12,7 +12,6 @@ recorded digest describe two different files.
 
 import os
 import struct
-import tempfile
 import zipfile
 
 try:
@@ -31,13 +30,17 @@ from rest_framework.views import APIView
 from accounts.models import AuditLog, User
 from accounts.permissions import IsApproved
 from accounts.utils import get_client_ip, log_action
+from evidence import access, scratch
 from evidence.crypto import EvidenceKeyLost
-from evidence.models import EvidenceRecord
+from evidence.models import CustodyEvent, EvidenceRecord
+from evidence.service import record_custody
+from netforensiq_backend.request_data import identifier
 
 from apk_engine.container import DEFAULT_MAX_EXTRACT_BYTES, inspect_archive
 from apk_engine.report import unexaminable
 
-from .apk_correlation import correlate_with_captures
+from . import intake
+from .apk_correlation import correlate_with_captures, without_other_cases
 from .apk_runner import run_examination
 
 # A submitted sample is untrusted input that is about to be unzipped, so there
@@ -207,7 +210,7 @@ class APKExaminationView(APIView):
 
     Multipart fields:
         file          the .apk or .zip                                (required)
-        provenance    seized | reference | synthetic                  (required)
+        provenance    seized | produced | reference | synthetic       (required)
         case_reference, fir_number, police_station, seized_from       (optional)
         acquisition_notes                                             (optional)
         archive_password  password for an encrypted ZIP                  (optional)
@@ -229,12 +232,8 @@ class APKExaminationView(APIView):
                 f'That sample is {upload.size / 1e6:.0f} MB. This path accepts '
                 f'up to {MAX_UPLOAD_BYTES / 1e6:.0f} MB.')
 
-        provenance = (request.data.get('provenance') or '').strip()
-        valid = {c for c, _ in EvidenceRecord.Provenance.choices}
-        valid.discard(EvidenceRecord.Provenance.UNATTESTED)
-        if provenance not in valid:
-            return self._refuse(
-                'Declare where this sample came from: ' + ', '.join(sorted(valid)) + '.')
+        provenance = intake.provenance(request.data, 'sample')
+        declared = intake.declared(request.data)
 
         head = upload.read(4)
         upload.seek(0)
@@ -243,25 +242,17 @@ class APKExaminationView(APIView):
                 'That is not a ZIP or APK. An Android package is a ZIP archive; '
                 'this file does not begin like one.')
 
-        tmp_dir = tempfile.mkdtemp(prefix='netforensiq-apk-')
-        tmp_path = os.path.join(tmp_dir, os.path.basename(upload.name) or 'sample.apk')
+        tmp_dir = scratch.new_folder('apk')
+        tmp_path = os.path.join(tmp_dir, 'sample.apk')
         try:
             with open(tmp_path, 'wb') as handle:
                 for chunk in upload.chunks(CHUNK_BYTES):
                     handle.write(chunk)
-            return self._examine(request, tmp_path, upload.name, provenance)
+            return self._examine(request, tmp_path, upload.name, provenance, declared)
         finally:
-            for path in (tmp_path, os.path.join(tmp_dir, '_inner.apk')):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            try:
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+            scratch.discard(tmp_dir)
 
-    def _examine(self, request, tmp_path, original_name, provenance):
+    def _examine(self, request, tmp_path, original_name, provenance, declared):
         data = request.data
         analysed_path, analysed_name, unwrapped_from = tmp_path, original_name, ''
 
@@ -302,7 +293,7 @@ class APKExaminationView(APIView):
                     analysed_name = os.path.basename(container['apk_members'][0])
                     unwrapped_from = original_name
 
-        record = self._seal(request, tmp_path, original_name, provenance)
+        record = self._seal(request, tmp_path, original_name, provenance, declared)
         if not isinstance(record, EvidenceRecord):
             return record
 
@@ -313,7 +304,7 @@ class APKExaminationView(APIView):
                 analysed_path,
                 container_path=tmp_path if unwrapped_from else None,
                 original_name=analysed_name)
-        report['correlation'] = correlate_with_captures(report)
+        report['correlation'] = correlate_with_captures(report, user=request.user)
 
         if len(container['apk_members']) > 1 and unwrapped_from:
             report['errors'].append(
@@ -327,9 +318,18 @@ class APKExaminationView(APIView):
         report['provenance'] = record.provenance
         report['provenance_label'] = record.get_provenance_display()
         report['sealed_sha256'] = record.sha256_hash
+        report['same_file_as'] = access.same_file(request.user, intake.sealed_twice(record))
+        report['scene_digest_matched'] = bool(record.scene_digest)
 
         assessment = report['assessment']
-        self._record_examination(request, record, report, assessment)
+        examination = self._record_examination(request, record, report, assessment)
+        report['examination_id'] = examination.id
+        record_custody(
+            record, CustodyEvent.Action.ANALYSED, actor=request.user,
+            actor_ip=get_client_ip(request),
+            detail=(f'Sample examined by APK engine {examination.engine_version or "(not run)"}: '
+                    f'tier {assessment["tier"]} ({assessment["label"]}). Reference table SHA-256 '
+                    f'{examination.baselines_sha256 or "not recorded"}'))
         log_action(
             request, AuditLog.Action.VIEW_EVIDENCE, user=request.user,
             username_attempted=request.user.username,
@@ -348,8 +348,8 @@ class APKExaminationView(APIView):
         from .models import ApkExamination
 
         analysed = ((report.get('file') or {}).get('sha256') or '').lower()
-        ApkExamination.objects.create(
-            evidence=record,
+        return ApkExamination.objects.create(
+            evidence=record, report=report,
             analysed_sha256=analysed if len(analysed) == 64 else '',
             package=((report.get('identity') or {}).get('package') or '')[:255],
             tier=assessment['tier'], tier_label=assessment['label'][:80],
@@ -360,27 +360,21 @@ class APKExaminationView(APIView):
                               .get('baselines.json') or ''),
             examined_by=request.user)
 
-    def _seal(self, request, tmp_path, original_name, provenance):
+    def _seal(self, request, tmp_path, original_name, provenance, declared):
         from evidence.service import ingest_evidence
 
-        data = request.data
         try:
-            with transaction.atomic():
-                # The exhibit is the file as received — the ZIP the officer was
-                # handed, not the .apk lifted out of it. The digest has to
-                # describe what was submitted, or it describes nothing.
-                return ingest_evidence(
-                    tmp_path,
-                    original_filename=original_name,
-                    collected_by=request.user,
-                    case_reference=(data.get('case_reference') or '').strip(),
-                    fir_number=(data.get('fir_number') or '').strip(),
-                    police_station=(data.get('police_station') or '').strip(),
-                    seized_from=(data.get('seized_from') or '').strip(),
-                    acquisition_notes=(data.get('acquisition_notes') or '').strip(),
-                    provenance=provenance,
-                    actor_ip=get_client_ip(request),
-                )
+            # The exhibit is the file as received — the ZIP the officer was
+            # handed, not the .apk lifted out of it. The digest has to
+            # describe what was submitted, or it describes nothing.
+            return ingest_evidence(
+                tmp_path,
+                original_filename=original_name,
+                collected_by=request.user,
+                provenance=provenance,
+                actor_ip=get_client_ip(request),
+                **declared,
+            )
         except ValueError as exc:
             return self._refuse(str(exc))
         except Exception as exc:
@@ -390,6 +384,64 @@ class APKExaminationView(APIView):
     @staticmethod
     def _refuse(detail, code=status.HTTP_400_BAD_REQUEST):
         return Response({'detail': detail}, status=code)
+
+
+class ExaminationsView(APIView):
+    """
+    Examinations already made, for every role that may read the exhibit.
+
+    GET /api/samples/examinations/?exhibit=<id>   what was concluded, newest first
+    GET /api/samples/examinations/<id>/           the whole report, as it was shown
+
+    Submitting a sample needs an examiner. Reading what one concluded does not:
+    the report holds package metadata, code references and addresses, none of the
+    exhibit's own content.
+    """
+
+    permission_classes = [IsApproved]
+    LISTED = 200
+
+    @staticmethod
+    def _row(exam):
+        return {
+            'id': exam.id, 'evidence': exam.evidence_id,
+            'exhibit_number': exam.evidence.exhibit_number,
+            'original_filename': exam.evidence.original_filename,
+            'package': exam.package, 'tier': exam.tier, 'tier_label': exam.tier_label,
+            'engine_version': exam.engine_version, 'analysed_sha256': exam.analysed_sha256,
+            'examined_at': exam.examined_at,
+            'examined_by': exam.examined_by.username if exam.examined_by_id else None,
+            'has_report': exam.has_report,
+        }
+
+    def get(self, request, pk=None):
+        from django.db.models import BooleanField, Case, Value, When
+
+        from .models import ApkExamination
+
+        exams = (access.examinations(request.user, ApkExamination.objects).select_related('evidence', 'examined_by')
+                 .annotate(has_report=Case(When(report__isnull=True, then=Value(False)),
+                                           default=Value(True), output_field=BooleanField())))
+        if pk is not None:
+            exam = exams.filter(pk=pk).first()
+            if exam is None:
+                return Response({'detail': 'No such examination.'},
+                                status=status.HTTP_404_NOT_FOUND)
+            log_action(
+                request, AuditLog.Action.VIEW_EVIDENCE, user=request.user,
+                username_attempted=request.user.username,
+                detail=f'Read the examination report of exhibit {exam.evidence.exhibit_number}')
+            report = exam.report
+            if report:
+                report = dict(report, correlation=without_other_cases(
+                    report.get('correlation'), request.user))
+            return Response(dict(self._row(exam), report=report))
+        exams = exams.defer('report')
+        exhibit = identifier(request.query_params, 'exhibit')
+        if exhibit:
+            exams = exams.filter(evidence_id=exhibit)
+        return Response({'count': exams.count(),
+                         'results': [self._row(e) for e in exams[:self.LISTED]]})
 
 
 class SecondOpinionView(APIView):
@@ -445,8 +497,8 @@ class SecondOpinionView(APIView):
     def get(self, request):
         from .models import ThirdPartyReport
 
-        reports = ThirdPartyReport.objects.select_related('evidence', 'imported_by')
-        exhibit = request.query_params.get('exhibit')
+        reports = access.reports(request.user, ThirdPartyReport.objects).select_related('evidence', 'imported_by')
+        exhibit = identifier(request.query_params, 'exhibit')
         if exhibit:
             reports = reports.filter(evidence_id=exhibit)
         return Response([self.present(r) for r in reports[:50]])
@@ -472,7 +524,7 @@ class SecondOpinionView(APIView):
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         subject = summary['subject']['sha256']
-        exhibit, matched_by, _exam = second_opinion.find_exhibit(subject)
+        exhibit, matched_by, _exam = second_opinion.find_exhibit(subject, request.user)
 
         existing = ThirdPartyReport.objects.filter(report_sha256=report_sha, evidence=exhibit).first()
         if existing:

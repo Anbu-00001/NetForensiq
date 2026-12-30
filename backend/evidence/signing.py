@@ -42,6 +42,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from django.conf import settings
 
+from .crypto import write_key_file
+
 SEED_BYTES = 32
 PUBLIC_BYTES = 32
 SIGNATURE_BYTES = 64
@@ -126,16 +128,9 @@ def load_private_key(create=False, replace_lost=False):
             )
 
     seed = os.urandom(SEED_BYTES)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        # Written 0600 from the moment it exists, not chmod'ed afterwards — the
-        # window between create and chmod is the whole vulnerability.
-        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
+    if not write_key_file(path, base64.b64encode(seed).decode()):
         # Two workers exporting for the first time at once: the other won.
         return _read(path)
-    with os.fdopen(handle, 'w') as fh:
-        fh.write(base64.b64encode(seed).decode())
     return _from_seed(seed, str(path))
 
 
@@ -170,9 +165,26 @@ def sign(context, data, private_key=None):
     return key.sign(context + data)
 
 
+_FIELD_PRIME = 2 ** 255 - 19
+# The y coordinates of the points whose order divides 8.
+_SMALL_ORDER_Y = frozenset({
+    0, 1, _FIELD_PRIME - 1,
+    int.from_bytes(bytes.fromhex(
+        '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05'), 'little'),
+    int.from_bytes(bytes.fromhex(
+        'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a'), 'little'),
+})
+
+
 def verify(context, data, signature, public_key):
     """True only for a valid RFC 8032 signature; never raises on bad input."""
     if len(public_key) != PUBLIC_BYTES or len(signature) != SIGNATURE_BYTES:
+        return False
+    # A key that is one of the curve's eight points of small order signs anything
+    # without a private key, and OpenSSL accepts it. The page's library refuses
+    # it, and refuses a y written as more than the field prime (bug 44).
+    y = int.from_bytes(public_key, 'little') & ((1 << 255) - 1)
+    if y >= _FIELD_PRIME or y in _SMALL_ORDER_Y:
         return False
     try:
         Ed25519PublicKey.from_public_bytes(public_key).verify(signature, context + data)

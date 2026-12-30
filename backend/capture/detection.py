@@ -16,12 +16,12 @@ by accident.
 
 import ipaddress
 import math
+import re
 import statistics
 from collections import defaultdict
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
 
 from . import base_rates
 from .models import Detection, Flow
@@ -52,6 +52,46 @@ def _parse_networks(entries):
     return parsed
 
 
+def _split_networks(text):
+    """The entries of a typed list: commas, semicolons and spaces all separate."""
+    return [entry for entry in re.split(r'[,;\s]+', text or '') if entry]
+
+
+def validate_home_net(text):
+    """
+    A typed monitored network, checked, as it will be stored. '' stays ''.
+
+    Raises ValueError naming what could not be read. A mistyped entry used to be
+    dropped and the private ranges used in its place, without a word: with the
+    wrong network, every rule about traffic leaving it looks the wrong way
+    (audit of 28 Dec 2026, bug 29).
+    """
+    entries = _split_networks(text)
+    good, bad = [], []
+    for entry in entries:
+        try:
+            good.append(str(ipaddress.ip_network(entry, strict=False)))
+        except ValueError:
+            bad.append(entry)
+    if bad:
+        raise ValueError(
+            f'Monitored network: {", ".join(repr(b) for b in bad)} is not a network '
+            f'this can read. Write each one as an address and a prefix length, such as '
+            f'192.168.1.0/24, separated by commas. A range such as 10.0.0.1-20 has to '
+            f'be written as prefixes.')
+    stored = ', '.join(dict.fromkeys(good))
+    if len(stored) > 400:
+        raise ValueError('Monitored network: the list is longer than 400 characters. '
+                         'Use fewer, wider networks.')
+    return stored
+
+
+def _unreadable_networks(session):
+    """Entries stored before they were checked at intake that cannot be read."""
+    entries = _split_networks(getattr(session, 'home_net', '') or '')
+    return [entry for entry in entries if not _parse_networks([entry])]
+
+
 def _home_networks():
     """The deployment-wide default, used when a capture declares nothing."""
     return _parse_networks(getattr(settings, 'HOME_NET', None) or DEFAULT_HOME_NET)
@@ -71,8 +111,9 @@ def session_home_networks(session):
     declared = (getattr(session, 'home_net', '') or '').strip()
     if not declared:
         return _home_networks()
-    nets = _parse_networks(e.strip() for e in declared.split(',') if e.strip())
-    return nets or _home_networks()
+    # New sessions are checked by validate_home_net. An older row may hold an entry
+    # that cannot be read; describe_home_net says so wherever the range is shown.
+    return _parse_networks(_split_networks(declared)) or _home_networks()
 
 
 def describe_home_net(source):
@@ -97,8 +138,13 @@ def describe_home_net(source):
     tool had drawn a single host, and "outside the monitored network" is the
     claim an exfiltration finding rests on.
     """
-    nets = source if isinstance(source, (list, tuple)) else session_home_networks(source)
-    return ', '.join(str(net) for net in nets)
+    if isinstance(source, (list, tuple)):
+        return ', '.join(str(net) for net in source)
+    text = ', '.join(str(net) for net in session_home_networks(source))
+    bad = _unreadable_networks(source)
+    if bad:
+        text += f' (declared, but not readable and not used: {", ".join(bad)})'
+    return text
 
 
 def is_internal(ip, networks=None):
@@ -175,10 +221,34 @@ def flow_direction(flow):
     responder as the source, which is common for inbound connections, and
     yields the client's ephemeral port instead of the service.
     """
-    initiator = flow.initiator_ip or flow.src_ip
-    if initiator == flow.src_ip:
-        return initiator, flow.dst_ip, flow.dst_port
-    return initiator, flow.src_ip, flow.src_port
+    client_ip, _client_port, server_ip, server_port = flow.endpoints()
+    return client_ip, server_ip, server_port
+
+
+def handshake_failed(flow):
+    """
+    Whether a TCP connection was attempted and never established.
+
+    Fewer than two packets back covers both of Zeek's cases, S0 (no reply) and
+    REJ (one RST). It misses a half-open scan of an open port, where the target
+    repeats its SYN-ACK: there the opener never sent an ACK of its own, which is
+    what completes a handshake (RFC 9293 s.3.5). `initiator_acked` is null for
+    captures imported before it was recorded, and the first test stands alone.
+    """
+    return flow.packets_received < 2 or flow.initiator_acked is False
+
+
+def half_open(flow):
+    """
+    A SYN that the opener never followed with an ACK.
+
+    tcp_flags_seen merges both directions, so on its own it called a probe that
+    was refused with RST/ACK a completed handshake (audit of 28 Dec 2026, bug 27).
+    """
+    flags = flow.tcp_flags_seen or ''
+    if flow.initiator_acked is None:
+        return 'S' in flags and 'A' not in flags
+    return 'S' in flags and not flow.initiator_acked
 
 
 SRC_RITA = 'RITA (Active Countermeasures) pkg/beacon/analyzer.go + etc/rita.yaml'
@@ -608,8 +678,7 @@ def rule_beaconing(session):
 
     pairs = defaultdict(list)
     for flow in session.flows.all():
-        initiator = flow.initiator_ip or flow.src_ip
-        peer = flow.dst_ip if initiator == flow.src_ip else flow.src_ip
+        initiator, peer, _port = flow_direction(flow)
         pairs[(initiator, peer)].append(flow)
 
     for (initiator, peer), flows in pairs.items():
@@ -642,7 +711,7 @@ def rule_beaconing(session):
             continue
 
         period = detail.get('interval_median_s', 0.0)
-        ports = sorted({f.dst_port for f in flows if f.dst_port})
+        ports = sorted({f.service_port for f in flows if f.service_port})
         findings.append(Detection(
             session=session, flow=flows[0],
             rule_id='C2_BEACON_PERIODIC',
@@ -696,7 +765,7 @@ def rule_beaconing_keepalive(session):
         if median < min_period:
             continue
 
-        initiator, peer, _ = flow_direction(flow)
+        initiator, peer, port = flow_direction(flow)
         if not is_internal(initiator, home) or is_internal(peer, home):
             continue  # egress only — see rule_beaconing
         if is_link_scoped(peer):
@@ -709,9 +778,8 @@ def rule_beaconing_keepalive(session):
         if score < alert:
             continue
 
-        peer = flow.dst_ip if (flow.initiator_ip or flow.src_ip) == flow.src_ip else flow.src_ip
-        subject = flow.initiator_ip or flow.src_ip
-        candidates[(subject, peer, flow.dst_port)].append((score, median, flow))
+        candidates[(initiator, peer, port)].append((score, median, flow))
+
     # One finding per (host, peer, port), not per connection.
     #
     # Measured on ordinary traffic (research/157) this rule produced 1,150
@@ -739,9 +807,9 @@ def rule_beaconing_keepalive(session):
             severity=Detection.Severity.MEDIUM,
             method=Detection.Method.RULE,
             confidence=min(score, 1.0),
-            subject_ip=flow.initiator_ip or flow.src_ip,
+            subject_ip=subject,
             rationale=(
-                f'A single connection to {peer}:{flow.dst_port} stayed open for '
+                f'A single connection to {peer}:{port} stayed open for '
                 f'{flow.duration_seconds:.0f}s and sent {flow.interval_count + 1} packets at a '
                 f'median interval of {median:.2f}s (MAD {flow.interval_mad:.2f}s, '
                 f'dispersion {flow.interval_dispersion:.3f}). Periodicity this tight inside '
@@ -881,9 +949,9 @@ def _dns_loose_ends(session):
 
     peers = defaultdict(set)
     non_dns = 0
-    for src, dst, port, proto in session.flows.values_list(
-            'src_ip', 'dst_ip', 'dst_port', 'app_protocol'):
-        if proto == 'DNS' or port == 53:
+    for src, dst, sport, dport, proto in session.flows.values_list(
+            'src_ip', 'dst_ip', 'src_port', 'dst_port', 'app_protocol'):
+        if proto == 'DNS' or 53 in (sport, dport):
             continue
         non_dns += 1
         peers[src].add(dst)
@@ -931,7 +999,7 @@ def rule_dns_tunnelling(session):
     # observed.
     long_label = defaultdict(lambda: {
         'count': 0, 'max_len': 0, 'max_entropy': 0.0,
-        'samples': [], 'flow': None, 'used': 0,
+        'samples': [], 'flow': None, 'used': 0, 'names': set(),
     })
 
     # Length AND entropy, not length OR entropy.
@@ -968,6 +1036,7 @@ def rule_dns_tunnelling(session):
             entry['used'] += 1
             continue
         entry['count'] += 1
+        entry['names'].add(record.query_name.lower())
         entry['max_len'] = max(entry['max_len'], record.subdomain_length)
         entry['max_entropy'] = max(entry['max_entropy'], record.query_entropy)
         entry['flow'] = entry['flow'] or record.flow
@@ -977,12 +1046,17 @@ def rule_dns_tunnelling(session):
     for (src_ip, parent), entry in long_label.items():
         if not entry['count']:
             continue
+        # A channel is a run of different names, because each one carries a new
+        # piece of data (at most 255 octets, RFC 1035 s.2.3.4). One name, however
+        # long, is a lookup that a link in a message can cause, so it is reported
+        # and does not get the severity of a tunnel (F-16 of the November audit).
+        single = len(entry['names']) == 1
         findings.append(Detection(
             session=session, flow=entry['flow'],
             rule_id='DNS_TUNNEL_LONG_LABEL',
             title=f'{entry["count"]} oversized DNS labels under {parent} from {src_ip}',
             category='exfiltration',
-            severity=Detection.Severity.HIGH,
+            severity=(Detection.Severity.LOW if single else Detection.Severity.HIGH),
             method=Detection.Method.RULE,
             confidence=min(entry['max_len'] / (label_len * _t('confidence_scale_multiplier')), 1.0),
             subject_ip=src_ip,
@@ -998,9 +1072,13 @@ def rule_dns_tunnelling(session):
                 f'dictionary words, which are suspicious for other reasons but are not '
                 f'tunnels. DNS-based reputation lookups (antivirus, spam blocklists) '
                 f'carry data in the name by design and must be ruled out. {method_note}'
+                + (' Only one such name was looked up. That is not a run of data, and '
+                   'a link or an image in a message is enough to cause it, so this is '
+                   'kept at LOW.' if single else '')
             ),
             evidence={
                 'observed_query_count': entry['count'],
+                'observed_distinct_names': len(entry['names']),
                 'queries_followed_by_a_connection_excluded': entry['used'],
                 'connection_evidence_available': connection_evidence,
                 'observed_max_label_length': entry['max_len'],
@@ -1134,13 +1212,8 @@ def rule_port_scan(session):
         # destinations instead: such a rule "can erroneously flag a legitimate
         # access such as that of Web crawlers or proxies".
         #
-        # A failure here is a flow whose peer never completed a handshake:
-        # fewer than two packets back covers both of Zeek's cases — S0,
-        # "connection attempt seen, no reply", and REJ, a single RST. A
-        # connection that carried anything at all returns more than that. It
-        # is the same test the covert-channel rule already uses, for the same
-        # reason (research/155 s.3.2).
-        failed = [entry for entry in probes if entry[3].packets_received < 2]
+        # See handshake_failed for what counts as a failure here.
+        failed = [entry for entry in probes if handshake_failed(entry[3])]
         combos = {(peer, port) for _, peer, port, _ in failed}
         attempted = {(peer, port) for _, peer, port, _ in probes}
         threshold = local_thresh if is_internal(source, home) else remote_thresh
@@ -1166,10 +1239,7 @@ def rule_port_scan(session):
             default=0,
         )
         targets = {peer for _, peer, _, _ in probes}
-        syn_only = sum(
-            1 for _, _, _, f in probes
-            if 'S' in (f.tcp_flags_seen or '') and 'A' not in (f.tcp_flags_seen or '')
-        )
+        syn_only = sum(1 for _, _, _, f in probes if half_open(f))
         syn_ratio = syn_only / len(probes) if probes else 0
         span = (probes[-1][0] - probes[0][0]).total_seconds()
         target_label = next(iter(targets)) if len(targets) == 1 else f'{len(targets)} hosts'
@@ -1201,7 +1271,10 @@ def rule_port_scan(session):
                    'probing spread across the capture, which a streaming detector holding '
                    f'state for only {timeout:.0f}s would not have reported.' if slow else '')
                 + ' Vulnerability scanners and monitoring systems produce identical traffic '
-                  'and should be whitelisted.'
+                  'and should be whitelisted. The source address is not proof of who did '
+                  'this: a probe that never completes a handshake can carry a forged '
+                  'address, and scanning tools offer decoys that put the addresses of '
+                  'uninvolved machines beside the real one.'
             ),
             evidence={
                 'failed_host_port_combinations': len(combos),
@@ -1212,6 +1285,7 @@ def rule_port_scan(session):
                 'spread_below_streaming_threshold': slow,
                 'total_span_seconds': round(span, 1),
                 'syn_only_connections': syn_only,
+                'source_address_verified': False,
                 'total_connections': len(probes),
                 'source_is_internal': is_internal(source, home),
                 'threshold_applied': threshold,
@@ -1228,28 +1302,38 @@ def rule_port_scan(session):
 
 
 def rule_exfiltration(session):
+    """
+    Far more sent than received, from inside the monitored network to outside.
+
+    Both ends are checked. Without that, 3 MB sent *into* the network was
+    reported as "3.1 MB outbound" with the outside address as the subject (audit
+    of 28 Dec 2026, bug 28). The volume percentile is taken over the same
+    outgoing conversations, for the same reason.
+    """
+    home = session_home_networks(session)
     findings = []
     entropy_high = _t('exfil_entropy_high')
     ratio_thresh = _t('exfil_ratio')
     floor = _t('exfil_absolute_floor')
     pct = _t('exfil_volume_percentile')
 
-    outbound = sorted(
-        v for v in session.flows.values_list('bytes_sent', flat=True) if v > 0
-    )
+    # Multicast, broadcast and link-local destinations are left out: the ratio
+    # this rule is built on is undefined for them. See LINK_SCOPED_NETWORKS.
+    leaving = []
+    for flow in session.flows.filter(bytes_sent__gt=0):
+        sender, peer, port = flow_direction(flow)
+        if (is_internal(sender, home) and not is_internal(peer, home)
+                and not is_link_scoped(peer)):
+            leaving.append((flow, sender, peer, port))
+
+    outbound = sorted(flow.bytes_sent for flow, *_ in leaving)
     if not outbound:
         return findings
 
     idx = min(int(len(outbound) * pct / 100), len(outbound) - 1)
     volume_threshold = max(outbound[idx], floor)
 
-    for flow in session.flows.all():
-        # Multicast, broadcast and link-local destinations first: the ratio
-        # this rule is built on is undefined for them. See LINK_SCOPED_NETWORKS.
-        _initiator, peer, _service = flow_direction(flow)
-        if is_link_scoped(peer) or is_link_scoped(flow.dst_ip):
-            continue
-
+    for flow, sender, peer, port in leaving:
         total_out = flow.bytes_sent
         total_in = flow.bytes_received or 1
         ratio = total_out / total_in
@@ -1257,11 +1341,10 @@ def rule_exfiltration(session):
         if total_out < volume_threshold or ratio < ratio_thresh:
             continue
 
-        peer = flow.dst_ip if flow.initiator_ip == flow.src_ip else flow.src_ip
         high_entropy = flow.payload_entropy >= entropy_high
         # TLS is encrypted by design, so entropy alone means nothing there.
         # Saying so on the record is what keeps this defensible.
-        tls_caveat = flow.app_protocol in ('TLS', 'HTTPS') or flow.dst_port == 443
+        tls_caveat = flow.app_protocol in ('TLS', 'HTTPS') or port == 443
 
         findings.append(Detection(
             session=session, flow=flow,
@@ -1281,9 +1364,9 @@ def rule_exfiltration(session):
             ),
             method=Detection.Method.RULE,
             confidence=min(ratio / (ratio_thresh * _t('confidence_scale_multiplier')), 1.0),
-            subject_ip=flow.initiator_ip,
+            subject_ip=sender,
             rationale=(
-                f'{flow.initiator_ip} sent {total_out:,} bytes to {peer}:{flow.dst_port} '
+                f'{sender} sent {total_out:,} bytes to {peer}:{port} '
                 f'while receiving only {flow.bytes_received:,} — a {ratio:.0f}:1 outbound '
                 f'asymmetry. Mean payload entropy {flow.payload_entropy:.2f} bits/byte '
                 f'({"above" if high_entropy else "below"} the {entropy_high} threshold at '
@@ -1307,6 +1390,9 @@ def rule_exfiltration(session):
                 'entropy_threshold': _cite('exfil_entropy_high'),
                 'ratio_threshold': _cite('exfil_ratio'),
                 'is_tls': tls_caveat,
+                'app_protocol': flow.app_protocol or None,
+                'home_net': describe_home_net(session),
+                'home_net_source': SRC_HOME_NET,
             },
         ))
     return findings
@@ -1320,7 +1406,7 @@ def rule_icmp_tunnel(session):
         if flow.avg_packet_size < size_thresh:
             continue
 
-        # dst_port carries type*256 + code (see processor._classify). Only echo
+        # The service port carries type*256 + code (see processor._classify). Only echo
         # request (8) and echo reply (0) are candidates: every ICMP tunnel in
         # the wild — ptunnel, icmpsh, icmptunnel — rides echo. ICMP *error*
         # messages quote the offending packet's header and 8 bytes of payload
@@ -1329,7 +1415,8 @@ def rule_icmp_tunnel(session):
         # this distinction alone removed 338 of 799 findings; the minimum
         # packet count below removed a further 238, and the two together took
         # the rule from 799 to 25. See research/96.
-        icmp_type = (flow.dst_port or 0) >> 8
+        sender, peer, type_and_code = flow_direction(flow)
+        icmp_type = (type_and_code or 0) >> 8
         if icmp_type not in (0, 8):
             continue
 
@@ -1337,7 +1424,6 @@ def rule_icmp_tunnel(session):
         if total_packets < _t('icmp_min_packets'):
             continue
 
-        peer = flow.dst_ip if flow.initiator_ip == flow.src_ip else flow.src_ip
         findings.append(Detection(
             session=session, flow=flow,
             rule_id='ICMP_TUNNEL_OVERSIZED',
@@ -1346,9 +1432,9 @@ def rule_icmp_tunnel(session):
             severity=Detection.Severity.HIGH,
             method=Detection.Method.RULE,
             confidence=min(flow.avg_packet_size / (size_thresh * _t('confidence_scale_multiplier')), 1.0),
-            subject_ip=flow.initiator_ip,
+            subject_ip=sender,
             rationale=(
-                f'{flow.initiator_ip} sent {flow.packets_sent} ICMP packets to {peer} '
+                f'{sender} sent {flow.packets_sent} ICMP packets to {peer} '
                 f'averaging {flow.avg_packet_size:.0f} bytes per packet (payload entropy '
                 f'{flow.payload_entropy:.2f}). Standard ping sends 56 bytes of payload on '
                 f'Linux and 32 on Windows — 84 and 60 bytes on the wire once headers are '
@@ -1481,6 +1567,9 @@ def rule_ioc_feed_match(session):
                 f"{hit['where']} was {hit['observed']}, which appears in "
                 f"{feed.name}"
                 + (f" ({indicator.context})" if indicator.context else '')
+                + ('. The feed lists one web address on that host, not the host '
+                   'itself, and this capture does not show which address was '
+                   'opened' if indicator.from_url else '')
                 + f'. This is an assertion by a third party, not a measurement '
                   f'made by this tool. {timing}'
             ),
@@ -1503,6 +1592,7 @@ def rule_ioc_feed_match(session):
                 'listed_on': (
                     indicator.listed_on.isoformat() if indicator.listed_on else None),
                 'feed_line': indicator.source_line,
+                'listed_as': 'one web address on this host' if indicator.from_url else 'this value',
                 'feed_days_after_traffic': stale,
                 'evidence_class': 'third-party assertion, not measured here',
                 'severity_cap': (
@@ -1559,17 +1649,14 @@ def statistical_anomalies(session):
             f"{r['feature']} {r['direction']}" for r in reasons[:3]
         )
 
-        # The other end of the conversation, not simply dst_ip: when the flow
-        # was initiated from what the capture records as the destination, both
-        # fields hold the same address and the title read "X → X".
-        peer = flow.dst_ip if flow.initiator_ip == flow.src_ip else flow.src_ip
+        subject, peer, _port = flow_direction(flow)
 
         findings.append(Detection(
             session=session,
             flow=flow,
             rule_id=ANOMALY_RULE_ID,
             title=(
-                f'{flow.initiator_ip} → {peer}: {top["feature"]} '
+                f'{subject} → {peer}: {top["feature"]} '
                 f'{top["direction"]} for this capture'
             ),
             category='anomaly',
@@ -1581,7 +1668,7 @@ def statistical_anomalies(session):
             # in evidence and confidence stays at the floor for a signal that
             # is a lead rather than a conclusion.
             confidence=0.5,
-            subject_ip=flow.initiator_ip,
+            subject_ip=subject,
             rationale=(
                 f'This conversation was isolated as unusual against the other '
                 f'flows in this same capture: {summary}. '
@@ -1720,7 +1807,11 @@ def synthesise_corroboration(session, findings):
     return summaries
 
 
-def analyse_session(session, clear_existing=True, dispatch_alerts=True):
+TITLE_LENGTH = Detection._meta.get_field('title').max_length
+
+
+def analyse_session(session, clear_existing=True, dispatch_alerts=True,
+                    still_growing=False, actor=None, actor_ip=None):
     """
     Run every rule over a completed capture and persist the findings.
 
@@ -1740,12 +1831,14 @@ def analyse_session(session, clear_existing=True, dispatch_alerts=True):
     docstring called that a safeguard against duplication; what it actually did
     was erase the investigators' record from a one-click button.
 
-    A finding is now matched to its predecessor on (rule_id, subject_ip,
-    title), and any decision recorded against that predecessor is carried
-    forward. Those three together identify the same claim about the same host:
-    the rule that made it, who it is about, and what it said. If a rule's
-    thresholds change enough to alter the title, the finding is genuinely a
-    different assertion and correctly arrives unreviewed.
+    A finding is matched to its predecessor on (rule_id, subject_ip, title) and,
+    where several share those, on the conversation it is about; see
+    `_carry_decisions`. If a rule's thresholds change enough to alter the title,
+    the finding is a different assertion and correctly arrives unreviewed.
+
+    `still_growing` is for a live watch, where the figures in a title rise from
+    one window to the next while the claim stays the same. There a decision also
+    follows the claim (rule, subject, peer) as long as its severity has not risen.
     """
     findings = []
     for rule in RULES:
@@ -1767,9 +1860,17 @@ def analyse_session(session, clear_existing=True, dispatch_alerts=True):
     # every finding sorts as 0.
     for finding in findings:
         finding.severity_rank = SEVERITY_WEIGHT.get(finding.severity, 0)
+        # bulk_create does not check lengths. SQLite stored a long title whole;
+        # PostgreSQL refused it, and every finding of the capture with it.
+        if len(finding.title) > TITLE_LENGTH:
+            finding.title = finding.title[:TITLE_LENGTH - 1] + '…'
 
     restored, carried_count, per_flow = _write_findings(
-        session, findings, clear_existing)
+        session, findings, clear_existing, still_growing)
+
+    if not still_growing:
+        from evidence.service import record_analysis
+        record_analysis(session, actor=actor, actor_ip=actor_ip)
 
     by_severity = defaultdict(int)
     by_rule = defaultdict(int)
@@ -1806,8 +1907,86 @@ def analyse_session(session, clear_existing=True, dispatch_alerts=True):
     }
 
 
+DECISION_FIELDS = ('triage_status', 'reviewed_by_id', 'reviewed_at', 'review_note')
+
+
+def claim_of(finding):
+    """
+    What a finding is about, without the figures that change as it goes on.
+
+    The rule, the host, and the peer and port where the finding names one. A
+    scan or a set of DNS names is about its source as a whole, so those have no
+    peer here: the flow attached to them is only their first example.
+    """
+    flow = finding.flow
+    if flow is None or finding.rule_id in ('RECON_PORT_SCAN', 'DNS_TUNNEL_LONG_LABEL'):
+        extra = (finding.evidence or {}).get('registered_domain', '')
+        return finding.rule_id, finding.subject_ip, extra, None
+    _client, peer, port = flow_direction(flow)
+    if finding.rule_id == 'C2_BEACON_PERIODIC':
+        port = None
+    return finding.rule_id, finding.subject_ip, peer, port
+
+
+def _conversation_of(finding):
+    """The conversation a finding points at, recognisable after a re-import."""
+    flow = finding.flow
+    return flow and (flow.protocol, *flow.endpoints(), flow.first_seen)
+
+
+def _carry_decisions(previous, findings, still_growing=False):
+    """
+    Give each decision an officer recorded to the one finding it was about.
+
+    Decisions were matched on rule, subject and title alone. Three findings can
+    share all three, and one officer's "dismissed" was then copied onto the two
+    nobody had looked at, in that officer's name (audit of 28 Dec 2026, bug 17).
+    So a decision moves only between findings that are alone in sharing the key,
+    in both sets. Whatever stays ambiguous arrives as new, which asks for a
+    second look and never claims one took place.
+
+    Returns how many were carried.
+    """
+    claim = lambda f: (f.rule_id, f.subject_ip, f.title)
+    keys = [claim, lambda f: (claim(f), _conversation_of(f))]
+    if still_growing:
+        keys.append(lambda f: claim_of(f))
+
+    def index(items, key):
+        found = defaultdict(list)
+        for item in items:
+            found[key(item)].append(item)
+        return found
+
+    waiting = {id(f): f for f in findings}
+    decided = {id(f): f for f in previous if f.triage_status != Detection.Triage.NEW}
+    restored = 0
+    for key in keys:
+        if not decided:
+            break
+        olds, news = index(previous, key), index(findings, key)
+        for old in list(decided.values()):
+            same_old, same_new = olds[key(old)], news.get(key(old), [])
+            if len(same_old) != 1 or len(same_new) != 1:
+                continue
+            new = same_new[0]
+            if id(new) not in waiting or new.severity_rank > old.severity_rank:
+                continue
+            for field in DECISION_FIELDS:
+                setattr(new, field, getattr(old, field))
+            if new.title != old.title:
+                # The officer decided about the earlier figures. Say which.
+                new.evidence = {**new.evidence, 'decided_when_it_read': old.title}
+            elif 'decided_when_it_read' in (old.evidence or {}):
+                new.evidence = {**new.evidence,
+                                'decided_when_it_read': old.evidence['decided_when_it_read']}
+            del waiting[id(new)], decided[id(old)]
+            restored += 1
+    return restored
+
+
 @transaction.atomic
-def _write_findings(session, findings, clear_existing):
+def _write_findings(session, findings, clear_existing, still_growing=False):
     """
     The only part of an analysis that writes, in one transaction.
 
@@ -1819,7 +1998,7 @@ def _write_findings(session, findings, clear_existing):
 
     Returns (restored, carried_count, per_flow).
     """
-    carried = {}
+    restored = carried_count = 0
     if clear_existing:
         # Both methods are cleared, not just the rules: leaving the model's
         # previous findings behind would accumulate a duplicate set on every
@@ -1828,25 +2007,11 @@ def _write_findings(session, findings, clear_existing):
         # Read inside this transaction rather than before the rules ran, so a
         # decision recorded by an investigator while the rules were running is
         # carried forward rather than deleted.
-        previous = session.detections.all()
-        for old_finding in previous:
-            if old_finding.triage_status != Detection.Triage.NEW:
-                carried[(old_finding.rule_id, old_finding.subject_ip, old_finding.title)] = {
-                    'triage_status': old_finding.triage_status,
-                    'reviewed_by_id': old_finding.reviewed_by_id,
-                    'reviewed_at': old_finding.reviewed_at,
-                    'review_note': old_finding.review_note,
-                }
-        previous.delete()
-
-    # Restore analyst decisions before the rows are written.
-    restored = 0
-    for finding in findings:
-        prior = carried.get((finding.rule_id, finding.subject_ip, finding.title))
-        if prior:
-            for field, value in prior.items():
-                setattr(finding, field, value)
-            restored += 1
+        previous = list(session.detections.select_related('flow'))
+        carried_count = sum(f.triage_status != Detection.Triage.NEW for f in previous)
+        # Before the rows are written, so that they are written once.
+        restored = _carry_decisions(previous, findings, still_growing)
+        session.detections.all().delete()
 
     Detection.objects.bulk_create(findings, batch_size=500)
 
@@ -1872,7 +2037,8 @@ def _write_findings(session, findings, clear_existing):
     # capture. Flows are grouped by score instead: at most one statement per
     # severity weight, in chunks under SQLite's bound-parameter limit. The final
     # state is the same as before for a first analysis.
-    session.flows.update(risk_score=0, is_analyzed=True)
+    session.flows.exclude(risk_score=0, is_analyzed=True).update(
+        risk_score=0, is_analyzed=True)
     by_score = defaultdict(list)
     for flow_id, score in per_flow.items():
         by_score[score].append(flow_id)
@@ -1880,4 +2046,4 @@ def _write_findings(session, findings, clear_existing):
         for start in range(0, len(flow_ids), 900):
             Flow.objects.filter(pk__in=flow_ids[start:start + 900]).update(risk_score=score)
 
-    return restored, len(carried), per_flow
+    return restored, carried_count, per_flow

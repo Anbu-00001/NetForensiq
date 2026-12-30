@@ -50,10 +50,10 @@ class CaseFixtureMixin:
     # do, so that nothing in the repository merely resembles a packet capture).
     EXHIBIT_CONTENT = None
 
-    def _ingest(self, **kwargs):
+    def _ingest(self, source=None, **kwargs):
         content = ({} if self.EXHIBIT_CONTENT is None else {'content': self.EXHIBIT_CONTENT})
         with override_settings(EVIDENCE_ROOT=Path(self.tmp) / 'pcaps'):
-            return ingest_evidence(make_capture_file(**content), **kwargs)
+            return ingest_evidence(source or make_capture_file(**content), **kwargs)
 
 
 class CaseModelTests(CaseFixtureMixin, TestCase):

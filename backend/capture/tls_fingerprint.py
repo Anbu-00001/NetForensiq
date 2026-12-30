@@ -68,6 +68,27 @@ def _u16(data, pos):
     return int.from_bytes(data[pos:pos + 2], 'big')
 
 
+def _handshake(data):
+    """
+    The body of the handshake record(s) at the start of `data`, or None if it is
+    not all there. A handshake message may be split over several records
+    (RFC 8446 s.5.1); they are joined until the message is complete.
+    """
+    body, pos = b'', 0
+    while pos + 5 <= len(data) and data[pos] == _TLS_HANDSHAKE_RECORD:
+        record_len = _u16(data, pos + 3)
+        record = data[pos + 5:pos + 5 + record_len]
+        if len(record) < record_len or not record:
+            return None
+        body += record
+        pos += 5 + record_len
+        if len(body) >= 4 and len(body) >= 4 + int.from_bytes(body[1:4], 'big'):
+            return body
+    # Whole records, but the message goes on: a fingerprint of half a hello would
+    # be a wrong fingerprint.
+    return None
+
+
 def parse_client_hello(data):
     """
     Decode a TLS ClientHello into the fields JA4 needs.
@@ -81,14 +102,8 @@ def parse_client_hello(data):
         if len(data) < 45 or data[0] != _TLS_HANDSHAKE_RECORD:
             return None
 
-        record_len = _u16(data, 3)
-        # The record header claims a length; if the segment is shorter, the
-        # handshake continues in a packet we are not looking at.
-        if len(data) < 5 + record_len:
-            return None
-        body = data[5:5 + record_len]
-
-        if not body or body[0] != _CLIENT_HELLO:
+        body = _handshake(data)
+        if body is None or body[0] != _CLIENT_HELLO:
             return None
 
         legacy_version = _u16(body, 4)

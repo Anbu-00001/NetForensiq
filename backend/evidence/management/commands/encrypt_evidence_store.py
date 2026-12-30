@@ -2,10 +2,8 @@
 # Copyright (c) 2026 Anbuchelvan Ganesan — NetForensiq (https://github.com/Anbu-00001/NetForensiq)
 """Encrypt sealed artefacts that were taken into custody before encryption was on."""
 
-import os
-from pathlib import Path
-
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 
 from evidence import crypto
 from evidence.models import CustodyEvent, EvidenceRecord
@@ -40,6 +38,9 @@ class Command(BaseCommand):
                 f'Generated a new key at {crypto._key_file()}. Escrow it now — '
                 f'without it every exhibit below becomes unreadable.'
             ))
+
+        if not opts['dry_run']:
+            self._finish_interrupted()
 
         pending = [r for r in EvidenceRecord.objects.all()
                    if not crypto.is_encrypted(r.stored_path)]
@@ -77,11 +78,17 @@ class Command(BaseCommand):
                 skipped += 1
                 continue
 
-            source = Path(record.stored_path)
-            sealed = source.with_suffix(source.suffix + '.enc')
-            crypto.encrypt_file(source, sealed, key)
-            os.replace(sealed, source)
+            crypto.encrypt_in_place(record.stored_path, key)
+            self._record(record, key, 'Store encrypted')
+            self.stdout.write(self.style.SUCCESS(f'  encrypted {record.exhibit_number}'))
+            done += 1
 
+        self.stdout.write(self.style.SUCCESS(f'\n{done} encrypted, {skipped} skipped.'))
+
+    @staticmethod
+    def _record(record, key, what):
+        """The row and its custody entry, together or not at all."""
+        with transaction.atomic():
             record.encrypted_at_rest = True
             record.encryption_algorithm = crypto.ALGORITHM
             record.encryption_key_id = crypto.key_id(key)
@@ -89,11 +96,31 @@ class Command(BaseCommand):
                                        'encryption_key_id'])
             record_custody(
                 record, CustodyEvent.Action.ENCRYPTED,
-                detail=(f'Store encrypted with {crypto.ALGORITHM}. The recorded '
+                detail=(f'{what} with {crypto.ALGORITHM}. The recorded '
                         f'SHA-256 is unchanged: it describes the capture as '
                         f'seized, not the file on disk.'),
             )
-            self.stdout.write(self.style.SUCCESS(f'  encrypted {record.exhibit_number}'))
-            done += 1
 
-        self.stdout.write(self.style.SUCCESS(f'\n{done} encrypted, {skipped} skipped.'))
+    def _finish_interrupted(self):
+        """
+        Complete the record of exhibits whose file was encrypted by a run that
+        stopped before it could say so. The file is replaced first and the row
+        saved second, so that is the state an interruption leaves (audit, bug 5).
+        """
+        key = crypto.load_key(create=False)
+        if key is None:
+            return
+        for record in EvidenceRecord.objects.filter(encrypted_at_rest=False):
+            if not crypto.is_encrypted(record.stored_path):
+                continue
+            ok, _ = record.verify()
+            if ok:
+                self._record(record, key, 'Store encrypted by an earlier run that was '
+                                          'interrupted; found encrypted')
+                self.stdout.write(self.style.SUCCESS(
+                    f'  completed the record of {record.exhibit_number}'))
+            else:
+                self.stderr.write(self.style.ERROR(
+                    f'  {record.exhibit_number} is encrypted on disk but its record does '
+                    f'not say so, and it could not be confirmed: '
+                    f'{record.unchecked_reason or "integrity check failed"}.'))

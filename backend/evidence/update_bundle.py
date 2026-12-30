@@ -198,14 +198,16 @@ def parse_and_verify_signature(text):
     if not isinstance(envelope, dict) or envelope.get('format') != FORMAT:
         raise MalformedBundle(f'not a {FORMAT} file')
 
-    sig = envelope.get('signature') or {}
+    sig = envelope.get('signature')
+    if not isinstance(sig, dict):
+        raise MalformedBundle('unsupported or missing signature')
     manifest_json = envelope.get('manifest_json')
     if sig.get('algorithm') != 'ed25519' or not isinstance(manifest_json, str):
         raise MalformedBundle('unsupported or missing signature')
     try:
         public = base64.b64decode(sig.get('public_key', ''), validate=True)
         value = base64.b64decode(sig.get('value', ''), validate=True)
-    except ValueError:
+    except (ValueError, TypeError):
         raise MalformedBundle('the signature or public key is not valid base64')
 
     fingerprint = signing.fingerprint(public)
@@ -222,7 +224,10 @@ def parse_and_verify_signature(text):
         raise MalformedBundle('unsupported manifest schema')
 
     payloads = {}
-    for key, encoded in (envelope.get('payloads') or {}).items():
+    carried = envelope.get('payloads') or {}
+    if not isinstance(carried, dict):
+        raise MalformedBundle('the payloads are not an object')
+    for key, encoded in carried.items():
         try:
             payloads[key] = base64.b64decode(encoded, validate=True)
         except (ValueError, TypeError):
