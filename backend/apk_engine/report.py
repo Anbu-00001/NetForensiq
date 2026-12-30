@@ -60,6 +60,8 @@ LIMITS = [
     'lambdas are not edges, so a missing path does not mean unreachable code.',
     'A signal is "validated" when it fired on none of the legitimate reference apps. The '
     'printed upper bound is how large its false-positive rate could still plausibly be.',
+    'Signatures are read, not verified: the certificate shown is the one the newest signature '
+    'scheme in the file names. "apksigner verify" checks that the signature is valid.',
     'Identity findings are only as complete as the reference set they are checked against. An '
     'empty reference set means no claim was checked, never that the claim was verified.',
     'Only DEX bytecode is indexed. An app whose logic is compiled for another runtime — Flutter, '

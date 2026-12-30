@@ -68,12 +68,18 @@ ELF_MAGIC = b'\x7fELF'
 # 4 MB limit did that to OpenSSL's libcrypto. Reading less of a file is a fact
 # about this engine; it must never be reported as a fact about the file, so
 # `partial` and `broken` are now separate things.
-MAX_ELF_ENTRIES = 64
-MAX_ELF_BYTES = 16 * 1024 * 1024
-MAX_TOTAL_ELF_BYTES = 64 * 1024 * 1024
-MAX_SECTIONS = 512
-MAX_SYMBOLS = 20000
-MAX_DYNAMIC_ENTRIES = 512
+#
+# They were 64 files, 16 MB each and 64 MB in all. An ordinary application with
+# several ABIs passes that, and a package could choose which of its libraries
+# were read by the order it stored them in (bug 14). What stops a hostile file
+# is the time and memory limit on the whole process (capture/apk_runner.py),
+# whose result is "could not be examined". Reaching one of these is reported.
+MAX_ELF_ENTRIES = 2000
+MAX_ELF_BYTES = 256 * 1024 * 1024
+MAX_TOTAL_ELF_BYTES = 1024 * 1024 * 1024
+MAX_SECTIONS = 65535
+MAX_SYMBOLS = 500_000
+MAX_DYNAMIC_ENTRIES = 20000
 
 # Section types, from the ELF specification (Tool Interface Standard, ELF 1.2,
 # figure 1-10) — the same values Android's linker reads.
@@ -181,6 +187,8 @@ class Elf:
         self.imports = set()
         self.exports = set()
         self.needed = set()
+        # A table longer than this reads; the rest of it is unread, not absent.
+        self.cut_short = False
         self._parse()
 
     def _parse(self):
@@ -267,7 +275,9 @@ class Elf:
             entry_size = 24 if self.bits == 64 else 16
             if section['entsize']:
                 entry_size = section['entsize']
-            count = min(section['size'] // max(entry_size, 1), MAX_SYMBOLS)
+            count = section['size'] // max(entry_size, 1)
+            if count > MAX_SYMBOLS:
+                count, self.cut_short = MAX_SYMBOLS, True
             for index in range(count):
                 base = section['offset'] + index * entry_size
                 if self.bits == 64:
@@ -309,7 +319,9 @@ class Elf:
             if strtab is None:
                 return
             entry_size = 16 if self.bits == 64 else 8
-            count = min(section['size'] // entry_size, MAX_DYNAMIC_ENTRIES)
+            count = section['size'] // entry_size
+            if count > MAX_DYNAMIC_ENTRIES:
+                count, self.cut_short = MAX_DYNAMIC_ENTRIES, True
             for index in range(count):
                 base = section['offset'] + index * entry_size
                 fields = _u(self.data, endian + ('QQ' if self.bits == 64 else 'II'), base)
@@ -414,7 +426,7 @@ def survey(apk_path):
             result['packers'][PACKER_LIBRARIES[stem]] = basename
 
         elf = Elf(data, partial=partial)
-        if partial:
+        if partial or elf.cut_short:
             result['partial_reads'].append(name)
         if elf.broken:
             result['broken_headers'].append(f'{name}: {elf.reason}')
@@ -431,6 +443,19 @@ def survey(apk_path):
             result['strings'].setdefault(group, set()).update(names)
 
     return _finalise(result)
+
+
+def unread(result):
+    """What `survey` did not reach, as sentences."""
+    notes = []
+    if result.get('truncated'):
+        notes.append(f'Native libraries: reading stopped after {result["elf_count"]:,} files; the '
+                     'rest were not examined.')
+    if result.get('partial_reads'):
+        names = result['partial_reads']
+        notes.append('Native libraries read only in part: ' + ', '.join(names[:5])
+                     + (f' and {len(names) - 5} more' if len(names) > 5 else '') + '.')
+    return notes
 
 
 def _finalise(result):

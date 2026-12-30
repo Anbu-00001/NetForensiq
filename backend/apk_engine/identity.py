@@ -29,7 +29,11 @@ COMPONENT_TAGS = ('activity', 'activity-alias', 'service', 'receiver', 'provider
 DEBUG_SUBJECT = {'common_name': 'Android Debug', 'organization_name': 'Android',
                  'country_name': 'US'}
 
-MAX_COMPONENTS = 400
+# Far above any application measured (the largest F-Droid package has a few
+# hundred). It used to be 400, and 400 empty activities hid every service and
+# receiver declared after them (audit of 28 Dec 2026, bug 14). Reaching it is now
+# reported, and rules out the conclusion that nothing was established.
+MAX_COMPONENTS = 20000
 
 
 def _attr(element, name):
@@ -42,7 +46,7 @@ def _attr(element, name):
     return value if value is not None else element.get(name)
 
 
-def _components(manifest):
+def _components(manifest, unread):
     components = []
     if manifest is None:
         return components
@@ -69,6 +73,8 @@ def _components(manifest):
                 'intent_filters': filters,
             })
             if len(components) >= MAX_COMPONENTS:
+                unread.append(f'The manifest declares more than {MAX_COMPONENTS:,} components; '
+                              'the rest were not read.')
                 return components
     return components
 
@@ -121,6 +127,8 @@ def read_identity(apk):
         'permissions': [], 'permission_api_level': None,
         'signing': {'schemes': {}, 'certificates': []},
         'errors': [],
+        # What the package holds and this examination did not reach.
+        'unread': [],
     }
 
     def attempt(label, fn):
@@ -153,7 +161,7 @@ def read_identity(apk):
     identity['launcher_activities'] = sorted(attempt('launcher', apk.get_main_activities) or [])
 
     manifest = attempt('manifest', apk.get_android_manifest_xml)
-    identity['components'] = attempt('components', lambda: _components(manifest)) or []
+    identity['components'] = attempt('components', lambda: _components(manifest, identity['unread'])) or []
 
     level, metadata = attempt('permission metadata',
                               lambda: _permission_metadata(identity['target_sdk'])) or (None, {})
@@ -173,13 +181,44 @@ def read_identity(apk):
         'v2': bool(attempt('v2 signature', apk.is_signed_v2)),
         'v3': bool(attempt('v3 signature', apk.is_signed_v3)),
     }
-    seen = set()
-    for cert in attempt('certificates', apk.get_certificates) or []:
-        described = attempt('certificate', lambda c=cert: _certificate(c))
-        if described and described['sha256'] not in seen:
-            seen.add(described['sha256'])
-            identity['signing']['certificates'].append(described)
+    if attempt('v3.1 signature', apk.is_signed_v31):
+        identity['signing']['schemes']['v3.1'] = True
+    identity['signing']['certificates'] = _signers(apk, attempt)
     return identity
+
+
+# Newest first. Android checks the newest scheme a package carries that the phone
+# understands and ignores the rest, so certificates from an older one say nothing
+# about who signed the file: a repackaged app that kept the original's META-INF
+# listed the genuine certificate first and passed as genuine (bug 15).
+# https://source.android.com/docs/security/features/apksigning
+SCHEMES = (('v3.1', 'get_certificates_v31'), ('v3', 'get_certificates_v3'),
+           ('v2', 'get_certificates_v2'), ('v1', 'get_certificates_v1'))
+
+
+def _signers(apk, attempt):
+    """Every certificate, newest scheme first, marked with the schemes that carry it."""
+    found, decisive = {}, None
+    for scheme, method in SCHEMES:
+        certificates = attempt(f'{scheme} certificates', getattr(apk, method)) or []
+        if certificates and decisive is None:
+            decisive = scheme
+        for cert in certificates:
+            described = attempt('certificate', lambda c=cert: _certificate(c))
+            if described:
+                entry = found.setdefault(described['sha256'],
+                                         dict(described, schemes=[], signs_this_file=False))
+                if scheme not in entry['schemes']:
+                    entry['schemes'].append(scheme)
+                entry['signs_this_file'] = entry['signs_this_file'] or scheme == decisive
+    return list(found.values())
+
+
+def signers(identity):
+    """(certificates Android would go by, the others the file also carries)."""
+    certificates = ((identity or {}).get('signing') or {}).get('certificates') or []
+    return ([c for c in certificates if c.get('signs_this_file', True)],
+            [c for c in certificates if not c.get('signs_this_file', True)])
 
 
 def components_with_action(identity, action, kinds=('receiver',)):

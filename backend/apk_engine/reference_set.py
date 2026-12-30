@@ -53,6 +53,7 @@ import os
 import re
 
 from . import reference
+from .identity import signers
 
 # Google requires a signing key whose validity ends after this date for
 # publication on Play ("the key you use to sign your app must have a validity
@@ -107,8 +108,9 @@ def check(identity, data=None):
 
     package = result['claims']['package']
     label = result['claims']['label']
-    certificates = (identity.get('signing') or {}).get('certificates') or []
+    certificates, leftover = signers(identity)
     present = {c['sha256'] for c in certificates}
+    also_present = {c['sha256'] for c in leftover}
 
     entry = entries.get(package)
     if entry and present and not (present & set(entry.get('certificates_sha256') or [])):
@@ -130,12 +132,31 @@ def check(identity, data=None):
                 f'"{entry.get("source", {}).get("note", "another channel")}". This file is '
                 'therefore not that build. A legitimate redistribution through another store '
                 'would also differ, so this alone does not establish who produced the file.')
+        kept = also_present & set(entry.get('certificates_sha256') or [])
+        if kept:
+            newest = next(iter(certificates[0].get('schemes') or ['']), '')
+            statement += (
+                f' The recorded certificate {sorted(kept)[0][:16]}… is also in the file, in an '
+                'older signature that current Android versions do not use.')
+            if newest.startswith('v3'):
+                # Only v3 lets a publisher move to a new key, and that looks the
+                # same from here: the proof of rotation is not checked.
+                tier = min(tier, 2)
+                statement += (
+                    ' That is what a publisher changing its key looks like, and also what a '
+                    'forgery that kept the old signature looks like. '
+                    '"apksigner verify --print-certs" tells them apart.')
+            else:
+                statement += (
+                    ' Leaving the original signature files in a repackaged application '
+                    'produces exactly this.')
         result['findings'].append({
             'id': 'identity.signer_not_authorised', 'title': title, 'statement': statement,
             'establishes': 'identity', 'tier': tier, 'authority': authority,
             'claimed_package': package,
             'expected_sha256': list(entry.get('certificates_sha256') or []),
             'observed_sha256': sorted(present),
+            'also_present_sha256': sorted(also_present),
             'source': entry.get('source', {}),
             'lookalikes': ['The same application redistributed by another store, which signs '
                            'with its own key (F-Droid and Google Play builds of the same app '

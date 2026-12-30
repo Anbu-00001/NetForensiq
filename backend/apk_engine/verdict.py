@@ -18,6 +18,9 @@ Rules of the decision, all visible in the report:
   is not the thing that could make it wrong. What could is a wrong reference
   entry, so the entry's own source travels with the finding.
 * Otherwise tier 1 if the manifest and code were both examined, tier 0 if not.
+  `unread` lists parts of the package the examination did not reach because it
+  hit one of its own limits; with any of those, tier 1 is not available either,
+  or padding would be a way to it (audit of 28 Dec 2026, bug 14).
 
 Experimental and unmeasured findings are still reported — under
 ``not_established``, with their counts — so the examiner sees them without the
@@ -33,7 +36,7 @@ from .sources import PHA, SOURCES
 
 
 def decide(integrity, behaviours, intel, examined_code, examined_manifest, reference=None,
-           gaps=()):
+           gaps=(), unread=()):
     basis, not_established, families, techniques = [], [], {}, {}
 
     def note(item, kind):
@@ -50,7 +53,7 @@ def decide(integrity, behaviours, intel, examined_code, examined_manifest, refer
     # Two running maxima rather than one, because the *words* depend on what
     # reached the tier: an identity finding alone must not be described as a
     # demonstrated behaviour.
-    tier = behavioural_tier = 1 if (examined_code and examined_manifest) else 0
+    tier = behavioural_tier = 1 if (examined_code and examined_manifest and not unread) else 0
     identity_tier = 0
 
     if intel and intel.get('identity_match'):
@@ -105,9 +108,11 @@ def decide(integrity, behaviours, intel, examined_code, examined_manifest, refer
     return assessment_for(
         tier, basis=basis, families=list(families.values()),
         techniques=list(techniques.values()), not_established=not_established,
-        summary=_summary(tier, basis, behaviours, intel),
+        summary=(_summary(tier, basis, behaviours, intel)
+                 or ('Part of this package was not reached, so no conclusion is offered. '
+                     + ' '.join(unread) if unread and tier == 0 else None)),
         vocabulary=IDENTITY_TIERS if identity_only and tier in IDENTITY_TIERS else None,
-        gaps=gaps)
+        gaps=list(gaps) + list(unread))
 
 
 def _summary(tier, basis, behaviours, intel):

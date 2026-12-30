@@ -118,12 +118,14 @@ def examine(apk_path, container_path=None, original_name='', baselines=None):
     from loguru import logger
     logger.disable('androguard')
     identity = codemap = None
+    unread = []
     try:
         from androguard.core.apk import APK
         from .identity import read_identity
         apk = APK(apk_path, raw=False)
         identity = read_identity(apk)
         errors.extend(identity.pop('errors'))
+        unread.extend(identity.pop('unread'))
         for cert in identity['signing']['certificates']:
             for anomaly in cert['subject_anomalies']:
                 anomaly['baseline'] = baseline_store.status(baselines, anomaly['id'])
@@ -134,13 +136,14 @@ def examine(apk_path, container_path=None, original_name='', baselines=None):
 
     if identity is not None:
         # Facts the capability detectors need that do not come from the manifest.
-        identity['bundled_packages'] = frameworks.bundled_payloads(apk_path)
-        identity['opaque_payloads'] = frameworks.opaque_payloads(apk_path)
+        identity['bundled_packages'] = frameworks.bundled_payloads(apk_path, unread)
+        identity['opaque_payloads'] = frameworks.opaque_payloads(apk_path, unread)
         # The native half. Read from the package's own bytes rather than from
         # androguard, because what matters includes ELF files that are not
         # where an ELF file is supposed to be — see native.py.
         try:
             identity['native'] = native.survey(apk_path)
+            unread.extend(native.unread(identity['native']))
         except Exception as exc:
             identity['native'] = {}
             errors.append(f'Native libraries could not be examined: {exc}')
@@ -191,7 +194,8 @@ def examine(apk_path, container_path=None, original_name='', baselines=None):
     report['assessment'] = decide(report['integrity'], report['behaviours'], report['intel'],
                                   examined_code, examined_manifest,
                                   reference=report['reference_set'],
-                                  gaps=(report.get('code') or {}).get('gaps') or [])
+                                  gaps=(report.get('code') or {}).get('gaps') or [],
+                                  unread=unread)
     try:
         report['reproduction'] = _reproduction(report, apk_path)
     except Exception as exc:

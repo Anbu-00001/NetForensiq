@@ -107,7 +107,9 @@ def gaps(found, dex_bytes):
 # Where a dropper's second stage is carried, if it ships with one.
 PAYLOAD_DIRS = ('assets/', 'res/raw/')
 PAYLOAD_MAGIC = {b'PK\x03\x04': 'archive', b'dex\n': 'dex'}
-MAX_ENTRIES_CHECKED = 400
+# Eight bytes are read from each, so this is about time and nothing else. At 400,
+# as it was, 400 small files in front of a bundled DEX hid it (bug 14).
+MAX_ENTRIES_CHECKED = 100_000
 
 
 # An opaque payload: a large entry whose bytes are indistinguishable from random.
@@ -129,7 +131,7 @@ MAX_ENTRIES_CHECKED = 400
 OPAQUE_MIN_BYTES = 1_000_000
 OPAQUE_MIN_ENTROPY = 7.99
 OPAQUE_WINDOW = 65536
-OPAQUE_MAX_CHECKED = 64
+OPAQUE_MAX_CHECKED = 4000
 
 # Compressed data is statistically random too; what separates it from encrypted
 # data is that it announces its format. These are the leading signatures each
@@ -177,15 +179,15 @@ def _entropy(data):
     return -sum(c / n * math.log2(c / n) for c in Counter(data).values())
 
 
-def opaque_payloads(apk_path):
+def opaque_payloads(apk_path, unread=None):
     """
     Large entries outside lib/ whose first 64 KB are statistically random.
 
-    Bounded twice: only entries of at least 1 MB are read, only their first 64 KB,
-    and at most OPAQUE_MAX_CHECKED of them — a package cannot make this read more
-    than 4 MB however it is built.
+    Bounded: only entries of at least 1 MB are read, only their first 64 KB, and at
+    most OPAQUE_MAX_CHECKED of them. Whatever is not looked at is added to `unread`.
     """
     found = []
+    unread = [] if unread is None else unread
     try:
         archive = zipfile.ZipFile(apk_path)
     except Exception:
@@ -193,6 +195,8 @@ def opaque_payloads(apk_path):
     checked = 0
     for info in archive.infolist():
         if checked >= OPAQUE_MAX_CHECKED:
+            unread.append(f'More than {OPAQUE_MAX_CHECKED:,} files of 1 MB or larger; the rest were '
+                          'not examined for an encrypted payload.')
             break
         name = info.filename
         if (info.is_dir() or info.file_size < OPAQUE_MIN_BYTES or name.startswith('lib/')
@@ -212,17 +216,17 @@ def opaque_payloads(apk_path):
     return found
 
 
-def bundled_payloads(apk_path):
+def bundled_payloads(apk_path, unread=None):
     """
     Entries under assets/ or res/raw/ that are themselves an archive or a DEX.
 
     Identified by magic bytes, not by extension, because a dropper that names
     its payload ``config.dat`` is the normal case rather than the exception.
-    Reads eight bytes per entry and stops after MAX_ENTRIES_CHECKED, so a
-    package with tens of thousands of entries cannot turn this into a denial of
-    service against the examiner.
+    Reads eight bytes per entry and stops after MAX_ENTRIES_CHECKED. Whatever is
+    not looked at is added to `unread`.
     """
     found = []
+    unread = [] if unread is None else unread
     try:
         archive = zipfile.ZipFile(apk_path)
     except Exception:
@@ -230,6 +234,8 @@ def bundled_payloads(apk_path):
     checked = 0
     for info in archive.infolist():
         if checked >= MAX_ENTRIES_CHECKED:
+            unread.append(f'More than {MAX_ENTRIES_CHECKED:,} files under assets/ and res/raw/; the '
+                          'rest were not examined for a bundled package.')
             break
         if not info.filename.startswith(PAYLOAD_DIRS) or info.file_size < 1024:
             continue

@@ -19,6 +19,7 @@ monitoring) is excluded at snapshot time, see refresh_data.py.
 """
 
 from . import reference
+from .identity import signers
 from .sources import PHA
 
 STRONG = ('file_hash', 'signing_certificate')
@@ -45,12 +46,17 @@ def match(sha256, identity, app_hosts):
         if sample['sha256'] == sha256:
             add('file_hash', sha256, sample['product'], 'identity')
 
-    certificates = {c['sha1'] for c in identity.get('signing', {}).get('certificates', [])} if identity else set()
+    signing, leftover = signers(identity)
+    certificates = {c['sha1'] for c in signing}
+    leftover = {c['sha1'] for c in leftover}
     package = (identity or {}).get('package') or ''
     hosts = set(app_hosts or ())
     for product in data.get('products', []):
         for cert in certificates & set(product.get('certificates_sha1', [])):
             add('signing_certificate', cert, product['name'], 'identity')
+        # In the file, but not what Android would go by: anyone can copy it in.
+        for cert in leftover & set(product.get('certificates_sha1', [])):
+            add('certificate_also_present', cert, product['name'], 'supporting')
         if package and package in product.get('packages', []):
             add('package_name', package, product['name'], 'supporting')
         for domain in hosts & set(product.get('c2_domains', [])):
